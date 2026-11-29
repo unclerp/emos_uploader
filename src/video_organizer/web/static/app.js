@@ -16,6 +16,7 @@ const state = {
     taskPageSize: 20,
     selectedFiles: [],
     manualMounts: [],
+    manualDocker: null,
     manualDirectory: { settingsKey: null, current: '', selectedFile: '', browseRequestId: 0 },
     organizeProvider: 'p123',
     organizePollTimer: null,
@@ -696,7 +697,8 @@ async function loadConfig() {
         state.config = await loadConfigFromApi();
         state.config.release_group_mapping ||= {};
         try {
-            const {paths} = await loadManualMountsFromApi();
+            const {docker, paths} = await loadManualMountsFromApi();
+            state.manualDocker = docker;
             state.manualMounts = paths || [];
         } catch (error) {
             console.warn('读取 Docker 数据挂载失败:', error.message);
@@ -879,12 +881,13 @@ function manualShortcutRow(group, entry = {}) {
 
 function renderManualRootCard(root, group) {
     const rootId = 'cfg-manual-root-' + group;
+    const readOnly = state.manualDocker !== false;
     return `<div data-manual-root="${group}">
         <div class="config-field">
             <div class="config-field-label">
                 <label for="${rootId}">数据根目录</label>
             </div>
-            <input type="text" id="${rootId}" data-manual-root-path value="${escapeHtml(root.path || '')}" autocomplete="off" spellcheck="false">
+            <input type="text" id="${rootId}" data-manual-root-path value="${escapeHtml(root.path || '')}" autocomplete="off" spellcheck="false"${readOnly ? ' readonly' : ''}>
         </div>
         <div class="config-table-wrap">
             <table class="config-table">
@@ -898,40 +901,28 @@ function renderManualRootCard(root, group) {
             <div class="add-row-bar">
                 <button type="button" class="btn btn-secondary btn-sm" data-add-directory>添加快捷目录</button>
                 <label><input type="radio" name="manualRootDefault" data-manual-root-default${root.default ? ' checked' : ''}> 默认根目录</label>
-                <button type="button" class="btn btn-danger btn-sm" data-remove-root>移除根目录</button>
+                ${readOnly ? '' : '<button type="button" class="btn btn-danger btn-sm" data-remove-root>移除根目录</button>'}
             </div>
         </div>
     </div>`;
 }
 
 function renderManualDirectoryConfig() {
-    const roots = state.config?.manual_processing?.roots || [];
-    const mounts = state.manualMounts;
+    const readOnly = state.manualDocker !== false;
+    const roots = readOnly ? manualRootChoices() : (state.config?.manual_processing?.roots || []);
+    const defaultPath = (roots.find(root => root.default) || roots[0])?.path;
     el.configEditor.innerHTML = `<div class="config-section-title">手动处理</div>
-        <div class="config-field">
-            <div class="config-field-label">
-                <span>Docker 数据挂载</span>
-                ${renderFieldHelp('manual-mounts', 'Docker 数据挂载', '挂载目录会自动出现在手动处理页。点击某个路径可以给它配置快捷目录。手动添加时填写容器内绝对路径。')}
-            </div>
-            <div class="add-row-bar" id="manualMountedRoots">${mounts.map(path =>
-                `<button type="button" class="btn btn-secondary btn-sm" data-configure-mount="${escapeHtml(path)}">${escapeHtml(path)}</button>`
-            ).join('') || '未检测到数据挂载'}</div>
-        </div>
-        <div id="manualRootCards">${roots.map(renderManualRootCard).join('')}</div>
-        <div class="add-row-bar"><button type="button" class="btn btn-secondary btn-sm" id="addManualRoot">添加根目录</button></div>`;
+        ${readOnly ? '<p>数据根目录由 Docker Compose 挂载决定。</p>' : ''}
+        <div id="manualRootCards">${roots.map((root, group) => renderManualRootCard({
+            ...root, default: root.path === defaultPath,
+        }, group)).join('') || (readOnly ? '<p>未检测到数据挂载。</p>' : '')}</div>
+        ${readOnly ? '' : '<div class="add-row-bar"><button type="button" class="btn btn-secondary btn-sm" id="addManualRoot">添加根目录</button></div>'}`;
     const cards = document.getElementById('manualRootCards');
     let nextGroup = roots.length;
-    const addRoot = (path = '') => {
-        const existing = Array.from(cards.querySelectorAll('[data-manual-root-path]'))
-            .find(input => path && input.value.trim() === path);
-        if (existing) { existing.focus(); return; }
-        cards.insertAdjacentHTML('beforeend', renderManualRootCard({path, default: !cards.children.length}, nextGroup++));
+    const addRoot = document.getElementById('addManualRoot');
+    if (addRoot) addRoot.onclick = () => {
+        cards.insertAdjacentHTML('beforeend', renderManualRootCard({default: !cards.children.length}, nextGroup++));
         cards.lastElementChild.querySelector('[data-manual-root-path]').focus();
-    };
-    document.getElementById('addManualRoot').onclick = () => addRoot();
-    document.getElementById('manualMountedRoots').onclick = event => {
-        const mount = event.target.closest('[data-configure-mount]');
-        if (mount) addRoot(mount.dataset.configureMount);
     };
     cards.onclick = event => {
         const card = event.target.closest('[data-manual-root]');
@@ -969,6 +960,13 @@ function readManualDirectoryConfig() {
             default: row.querySelector('input[type="radio"]').checked,
         })),
     }));
+    if (state.manualDocker !== false) {
+        const mounted = new Set(state.manualMounts);
+        const hasDefault = roots.some(root => root.default);
+        for (const root of state.config?.manual_processing?.roots || []) {
+            if (!mounted.has(root.path)) roots.push({...root, default: root.default && !hasDefault});
+        }
+    }
     return {roots};
 }
 
@@ -1370,9 +1368,11 @@ function stopLiveLog() {
 
 function manualRootChoices() {
     const configured = state.config?.manual_processing?.roots || [];
-    const paths = new Set(configured.map(root => root.path));
-    const roots = [...configured, ...state.manualMounts.filter(path => !paths.has(path)).map(path => ({path, directories: []}))];
-    return roots.length ? roots : [{path: '/input', directories: []}];
+    if (state.manualDocker === false) {
+        return configured.length ? configured : [{path: '/input', directories: []}];
+    }
+    const byPath = new Map(configured.map(root => [root.path, root]));
+    return state.manualMounts.map(path => byPath.get(path) || {path, directories: []});
 }
 
 function refreshManualDirectories() {
@@ -1382,9 +1382,17 @@ function refreshManualDirectories() {
     if (state.manualDirectory.settingsKey === settingsKey) return;
     state.manualDirectory.settingsKey = settingsKey;
     const initial = roots.find(root => root.default) || roots[0];
+    el.manualRootSelect.disabled = !initial;
+    el.manualDirectorySelect.disabled = !initial;
     el.manualRootSelect.innerHTML = roots.map(root =>
         `<option value="${escapeHtml(root.path)}">${escapeHtml(root.path)}</option>`
     ).join('');
+    if (!initial) {
+        el.manualDirectorySelect.innerHTML = '';
+        useManualDirectory('');
+        el.manualCurrentDirectory.textContent = '未检测到数据挂载';
+        return;
+    }
     el.manualRootSelect.value = initial.path;
     selectManualRoot(initial.path);
 }
@@ -1423,7 +1431,12 @@ function manualDirectoryStart() {
 }
 
 async function browseFile() {
-    await browsePath(manualDirectoryStart());
+    const path = manualDirectoryStart();
+    if (!path && state.manualDocker !== false) {
+        showToast('未检测到数据挂载', 'warning');
+        return;
+    }
+    await browsePath(path);
 }
 
 function showBrowseModal(data) {

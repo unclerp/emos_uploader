@@ -610,14 +610,16 @@ def mounted_data_directories(mountinfo: str) -> List[str]:
 @router.get("/mounts")
 def get_manual_mounts():
     """检测 Docker 数据挂载。非容器部署使用手动配置的根目录。"""
+    docker = False
     try:
-        if Path("/.dockerenv").is_file():
-            return {"paths": mounted_data_directories(
+        docker = Path("/.dockerenv").is_file()
+        if docker:
+            return {"docker": True, "paths": mounted_data_directories(
                 Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
             )}
     except OSError:
         logger.debug("无法读取手动处理目录挂载表", exc_info=True)
-    return {"paths": []}
+    return {"docker": docker, "paths": []}
 
 
 @router.get("/browse")

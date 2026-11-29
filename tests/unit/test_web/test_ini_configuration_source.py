@@ -17,7 +17,7 @@ from video_organizer.database.models import (
     Base, AuthUser, ManualRule, ReleaseGroupMapping, LlmProvider, RuntimeConfig,
 )
 from video_organizer.web.routers import config as config_routes
-from video_organizer.web.routers.manual import mounted_data_directories
+from video_organizer.web.routers.manual import get_manual_mounts, mounted_data_directories
 
 
 @pytest.fixture
@@ -75,6 +75,12 @@ def test_manual_mounts_only_return_directory_mount_targets(monkeypatch):
         "28 19 8:1 /host/ready /input ro - ext4 /dev/sda1 rw",
     ])
     assert mounted_data_directories(mountinfo) == ["/input", "/app/media", "/archive media"]
+
+
+def test_docker_mount_inventory_stays_authoritative_when_empty(monkeypatch):
+    monkeypatch.setattr(Path, "is_file", lambda path: str(path) == "/.dockerenv")
+    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: "")
+    assert get_manual_mounts() == {"docker": True, "paths": []}
 
 
 @pytest.mark.parametrize("method,path,body", [

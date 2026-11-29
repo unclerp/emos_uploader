@@ -279,7 +279,8 @@ test('手动处理按配置列出目录，以当前目录浏览和扫描并保�
             ]},
             {path: '/other', directories: [{name: '综艺', path: '综艺', default: true}]},
         ] } };
-        state.manualMounts = ['/input', '/archive'];
+        state.manualDocker = true;
+        state.manualMounts = ['/input', '/archive', '/other'];
         state.selectedFiles = [{path: '/input/原有.mkv', checked: true}];
         const actions = [];
         browsePathFromApi = async path => { actions.push(['browse', path]); return {path}; };
@@ -318,7 +319,38 @@ test('手动处理按配置列出目录，以当前目录浏览和扫描并保�
         ['browse', '/archive'],
     ]);
     assert.deepEqual(data.paths, ['/input/原有.mkv', '/input/剧集/日剧/子目录/新增.mkv']);
-    assert.equal(data.current, '/input');
+    assert.equal(data.current, '未检测到数据挂载');
+});
+
+test('Docker 手动处理只显示挂载根目录，保留旧快捷配置', () => {
+    const p = page([]);
+    const rendered = p.run(`
+        state.manualDocker = true;
+        state.manualMounts = ['/input', '/archive'];
+        state.config = {manual_processing: {roots: [
+            {path:'/input', directories:[{name:'影片',path:'电影',default:true}]},
+            {path:'/old', default:true, directories:[{name:'旧入口',path:'旧目录'}]},
+        ]}};
+        el.configEditor = {};
+        document.getElementById = id => id === 'manualRootCards' ? {} : null;
+        renderManualDirectoryConfig();
+        el.configEditor.innerHTML;
+    `);
+    assert.match(rendered, /value="\/input"[^>]*readonly/);
+    assert.match(rendered, /value="\/archive"[^>]*readonly/);
+    assert.match(rendered, /影片/);
+    assert.doesNotMatch(rendered, /\/old|添加根目录|移除根目录/);
+    const saved = JSON.parse(p.run(`
+        document.querySelectorAll = () => [{
+            querySelector: selector => selector === '[data-manual-root-path]' ? {value:'/input'} : {checked:true},
+            querySelectorAll: () => [],
+        }];
+        JSON.stringify(readManualDirectoryConfig());
+    `));
+    assert.deepEqual(saved.roots, [
+        {path:'/input', default:true, directories:[]},
+        {path:'/old', default:false, directories:[{name:'旧入口',path:'旧目录'}]},
+    ]);
 });
 
 test('监控路径映射说明区分路径替换、Docker 挂载与 qB 自有映射', () => {
