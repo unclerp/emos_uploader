@@ -13,6 +13,10 @@ from .session import get_session_local
 lock = threading.RLock()
 
 
+class TaskCancelled(Exception):
+    """工作线程或自动监控遇到已经取消的任务。"""
+
+
 def _identity(path, targets):
     path = Path(path).absolute()
     stat = path.stat()
@@ -63,6 +67,7 @@ def prepare_task(
     status="processing",
     tmdb_override=None,
     telegram_config=None,
+    allow_cancelled=True,
 ):
     path, target, fingerprint, key = _identity(path, targets)
     with lock, get_session_local()() as db:
@@ -74,6 +79,8 @@ def prepare_task(
         if task_id and task is None:
             raise ValueError("任务不存在")
         if task is not None:
+            if task.status in ("cancelling", "cancelled") and not allow_cancelled:
+                raise TaskCancelled()
             if str(Path(task.file_path).absolute()) != path:
                 raise ValueError("任务路径不匹配")
             if task.targets not in ("unknown", target):
@@ -164,6 +171,10 @@ def query_tasks(db, status=None, search=None):
             UploadTask.status.in_(["failed", "queued", "processing", "uploading"]),
             UploadTask.failure_count > 0,
         )
+    elif status == "active_processing":
+        query = query.filter(
+            UploadTask.status.in_(["processing", "uploading", "cancelling", "finalizing"])
+        )
     elif status:
         query = query.filter(UploadTask.status == status)
     if search:
@@ -205,23 +216,71 @@ def get_attempts(task_id):
 
 def recover_interrupted(db):
     """进程重启后不把中断中的重试误报成已解决。"""
+    for task in db.query(UploadTask).filter_by(status="cancelling"):
+        _append_cancellation(db, task)
     for task in db.query(UploadTask).filter(
-        UploadTask.status.in_(["queued", "processing", "uploading"])
+        UploadTask.status.in_(["queued", "processing", "uploading", "finalizing"])
     ):
+        finalizing = task.status == "finalizing"
         history = TaskHistory(
             file_path=task.file_path,
             status="failed",
-            error_message="服务重启，前次处理未完成，请重试",
+            error_message=(
+                "服务重启，上传确认结果未知，请检查远端后手动重试"
+                if finalizing
+                else "服务重启，前次处理未完成，请重试"
+            ),
             end_time=datetime.now(),
         )
         db.add(history)
-        _append(db, task, history, auto_retry=True)
+        _append(db, task, history, auto_retry=not finalizing)
     db.commit()
 
 
 def set_task_status(task_id, status):
     with lock, get_session_local()() as db:
         task = db.get(UploadTask, task_id)
+        if task and task.status in ("cancelling", "cancelled"):
+            return False
         if task:
             task.status, task.updated_at = status, datetime.now()
             db.commit()
+        return True
+
+
+def check_cancellation(task_id):
+    if not task_id:
+        return
+    with get_session_local()() as db:
+        task = db.get(UploadTask, task_id)
+        if task and task.status in ("cancelling", "cancelled"):
+            raise TaskCancelled()
+
+
+def _append_cancellation(db, task):
+    history = TaskHistory(
+        file_path=task.file_path, status="cancelled", end_time=datetime.now()
+    )
+    db.add(history)
+    _append(db, task, history)
+
+
+def cancel_task(task_id):
+    """排队任务立即取消。工作线程中的任务在安全边界确认停止。"""
+    with lock, get_session_local()() as db:
+        task = db.get(UploadTask, task_id)
+        if task is None:
+            return None
+        was_queued = task.status == "queued"
+        if was_queued:
+            _append_cancellation(db, task)
+            db.commit()
+        elif task.status in ("processing", "uploading"):
+            task.status, task.updated_at = "cancelling", datetime.now()
+            task.auto_retry = False
+            db.commit()
+        elif task.status == "finalizing":
+            raise ValueError("已开始向服务端确认上传结果，请等待确认完成")
+        elif task.status not in ("cancelling", "cancelled"):
+            raise ValueError("任务已结束，无法取消")
+        return task.status, task.file_path, was_queued

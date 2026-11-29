@@ -358,6 +358,7 @@ class LiveConfig:
                     "_uploaded_files",
                     "_failed_files",
                     "_queued_files",
+                    "_cancelled_queue_files",
                     "_queue_lock",
                     "_file_downloader_map",
                     "_upload_queue",

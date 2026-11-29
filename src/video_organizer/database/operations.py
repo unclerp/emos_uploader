@@ -33,8 +33,17 @@ def record_task(
 
     try:
         from .task_tracking import lock, append_result
+        from .models import UploadTask
 
         with lock, session_local() as db:
+            if task_id:
+                existing = db.get(UploadTask, task_id)
+                if existing and existing.status == "cancelled":
+                    return False
+                if existing and existing.status == "cancelling":
+                    if status != "cancelled":
+                        error_message = None
+                    status, auto_retry = "cancelled", False
             record = TaskHistory(
                 file_path=file_path,
                 status=status,

@@ -12,6 +12,7 @@ import datetime
 import hashlib
 import html
 
+from ..database.task_tracking import TaskCancelled
 from ..notifications.telegram import notified_upload, notify_progress
 
 _logger = logging.getLogger(__name__)
@@ -44,6 +45,26 @@ def _report_upload_progress(
         )
     except Exception:
         pass  # Web 模块未加载时忽略
+
+
+class UploadRetry(Retry):
+    """在 HTTP 客户端内部重试前也检查取消，防止同一分片被自动重发。"""
+
+    def __init__(self, *args, cancel_check, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cancel_check = cancel_check
+
+    def new(self, **kwargs):
+        return super().new(cancel_check=self.cancel_check, **kwargs)
+
+    def increment(self, *args, **kwargs):
+        self.cancel_check()
+        return super().increment(*args, **kwargs)
+
+    def sleep(self, response=None):
+        self.cancel_check()
+        super().sleep(response)
+        self.cancel_check()
 
 
 class RobustEmosVideoUploader:
@@ -193,7 +214,7 @@ class RobustEmosVideoUploader:
         session = requests.Session()
 
         # 配置重试策略
-        retry_strategy = Retry(
+        retry_strategy = UploadRetry(
             total=5,  # 最大重试次数
             status_forcelist=[429, 500, 502, 503, 504],  # 需要重试的状态码
             allowed_methods=[
@@ -205,6 +226,7 @@ class RobustEmosVideoUploader:
                 "TRACE",
             ],  # 允许重试的方法
             backoff_factor=1,  # 重试间隔
+            cancel_check=self._check_cancel,
         )
 
         # 创建适配器
@@ -217,6 +239,10 @@ class RobustEmosVideoUploader:
         session.mount("https://", adapter)
 
         return session
+
+    def _check_cancel(self):
+        if check := getattr(self, "cancel_check", None):
+            check()
 
     def _format_speed(self, bytes_per_second):
         """格式化速度显示"""
@@ -408,6 +434,7 @@ class RobustEmosVideoUploader:
             return None
 
         for attempt in range(max_retries):
+            self._check_cancel()
             try:
                 response = self.session.get(
                     url, headers=self.headers, params=params, timeout=20
@@ -446,6 +473,7 @@ class RobustEmosVideoUploader:
         params = {"item_type": item_type, "item_id": item_id}
 
         for attempt in range(max_retries):
+            self._check_cancel()
             try:
                 response = self.session.get(
                     url, headers=self.headers, params=params, timeout=30
@@ -498,6 +526,7 @@ class RobustEmosVideoUploader:
         headers["content-type"] = "application/json"
 
         for attempt in range(max_retries):
+            self._check_cancel()
             try:
                 response = self.session.post(
                     url, headers=headers, data=json.dumps(data), timeout=30
@@ -544,6 +573,7 @@ class RobustEmosVideoUploader:
         chunk_size = len(chunk_data)
 
         for attempt in range(max_retries):
+            self._check_cancel()
             try:
                 content_range = f"bytes {start_byte}-{end_byte-1}/{file_size}"
                 headers = {
@@ -606,6 +636,7 @@ class RobustEmosVideoUploader:
         chunk_size = len(chunk_data)
 
         for attempt in range(max_retries):
+            self._check_cancel()
             try:
                 headers = {
                     "Content-Length": str(chunk_size),
@@ -655,6 +686,7 @@ class RobustEmosVideoUploader:
             "Content-Range": f"bytes 0-{file_size-1}/{file_size}",
             "Content-Type": "application/octet-stream",
         }
+        self._check_cancel()
         with open(file_path, "rb") as f:
             response = self.session.put(
                 upload_url,
@@ -674,6 +706,7 @@ class RobustEmosVideoUploader:
             "Content-Length": str(file_size),
             "Content-Type": "application/octet-stream",
         }
+        self._check_cancel()
         with open(file_path, "rb") as f:
             response = self.session.put(
                 upload_url,
@@ -753,6 +786,7 @@ class RobustEmosVideoUploader:
         headers["content-type"] = "application/json"
 
         for attempt in range(3):
+            self._check_cancel()
             try:
                 resp = self.session.post(
                     merge_url,
@@ -872,6 +906,7 @@ class RobustEmosVideoUploader:
         print(f"请求 presigns: {url} ({num_chunks} 个分片)")
 
         for attempt in range(max_retries):
+            self._check_cancel()
             try:
                 response = self.session.post(
                     url, headers=headers, data=json.dumps(data), timeout=30
@@ -939,6 +974,7 @@ class RobustEmosVideoUploader:
 
         with open(file_path, "rb") as f:
             for chunk_num in range(total_chunks):
+                self._check_cancel()
                 if chunk_num in uploaded_chunks:
                     successful_chunks += 1
                     print(f"⊘ 分片 {chunk_num + 1}/{total_chunks} 已上传，跳过")
@@ -1034,6 +1070,7 @@ class RobustEmosVideoUploader:
 
         with open(file_path, "rb") as f:
             for chunk_num in range(total_chunks):
+                self._check_cancel()
                 if chunk_num in uploaded_chunks:
                     successful_chunks += 1
                     print(f"⊘ 分片 {chunk_num + 1}/{total_chunks} 已上传，跳过")
@@ -1109,6 +1146,7 @@ class RobustEmosVideoUploader:
             "Upload-Metadata": metadata,
         }
 
+        self._check_cancel()
         print(f"创建 tusd 上传会话...")
         try:
             create_resp = req.post(
@@ -1144,11 +1182,13 @@ class RobustEmosVideoUploader:
 
         with open(file_path, "rb") as f:
             for chunk_num in range(total_chunks):
+                self._check_cancel()
                 chunk_data = f.read(chunk_size)
                 chunk_len = len(chunk_data)
 
                 # 获取当前偏移量
                 for head_attempt in range(3):
+                    self._check_cancel()
                     try:
                         head_resp = req.head(
                             location,
@@ -1170,6 +1210,7 @@ class RobustEmosVideoUploader:
                     }
 
                     for attempt in range(5):
+                        self._check_cancel()
                         try:
                             patch_resp = req.patch(
                                 location,
@@ -1206,6 +1247,7 @@ class RobustEmosVideoUploader:
                 time.sleep(0.2)
 
         # 验证上传完成
+        self._check_cancel()
         try:
             final_head = req.head(location, headers={"Tus-Resumable": "1.0.0"}, timeout=30)
             final_offset = int(final_head.headers.get("Upload-Offset", "0"))
@@ -1286,6 +1328,7 @@ class RobustEmosVideoUploader:
             """上传单个分片（在子线程中执行）"""
             nonlocal _completed_count, _failed_count
 
+            self._check_cancel()
             chunk_num = ci["chunk_num"]
             part_len = ci["part_len"]
 
@@ -1298,6 +1341,7 @@ class RobustEmosVideoUploader:
                 chunk_data = f.read(part_len)
 
             for attempt in range(5):
+                self._check_cancel()
                 try:
                     part_headers = {
                         "Content-Length": str(part_len),
@@ -1348,19 +1392,17 @@ class RobustEmosVideoUploader:
                                     uploaded_chunks, uploaded_etags, file_path
                                 )
 
-                        del chunk_data
                         return True
 
                     print(f"分片 {chunk_num + 1} 失败: {part_resp.status_code}")
                     if attempt < 4:
                         time.sleep(min(attempt + 1, 3))
+                except TaskCancelled:
+                    raise
                 except Exception as e:
                     print(f"分片 {chunk_num + 1} 异常: {e}")
                     if attempt < 4:
                         time.sleep(min(attempt + 1, 3))
-                finally:
-                    if 'chunk_data' in locals():
-                        del chunk_data
 
             with _lock:
                 _failed_count += 1
@@ -1375,14 +1417,21 @@ class RobustEmosVideoUploader:
                 future = executor.submit(_upload_one, ci)
                 futures[future] = ci
 
-            for future in as_completed(futures):
-                ci = futures[future]
-                if not future.result():
-                    print(f"✗ 分片 {ci['chunk_num'] + 1} 上传失败，取消剩余任务")
-                    for f in futures:
-                        if not f.done():
-                            f.cancel()
-                    break
+            try:
+                for future in as_completed(futures):
+                    ci = futures[future]
+                    if not future.result():
+                        print(f"✗ 分片 {ci['chunk_num'] + 1} 上传失败，取消剩余任务")
+                        for pending in futures:
+                            pending.cancel()
+                        break
+            except TaskCancelled:
+                for pending in futures:
+                    pending.cancel()
+                # executor 退出前等待正在发送的请求，文件和临时副本此时仍然有效。
+                raise
+
+        self._check_cancel()
 
         if _failed_count > 0:
             print(f"✗ 有 {_failed_count} 个分片上传失败")
@@ -1505,6 +1554,7 @@ class RobustEmosVideoUploader:
         skip_existing_media=False,
     ):
         """完整的上传流程（支持断点续传与已有资源排重）"""
+        self._check_cancel()
         file_path_obj = Path(file_path)
         file_size = file_path_obj.stat().st_size
         file_name = file_path_obj.name
@@ -1518,6 +1568,7 @@ class RobustEmosVideoUploader:
                     video_season_id=video_season_id,
                     video_episode_id=video_episode_id,
                 )
+                self._check_cancel()
                 if dup:
                     uploader_name = (
                         dup.get("user_pseudonym") or dup.get("user_id") or "其他用户"
@@ -1545,6 +1596,8 @@ class RobustEmosVideoUploader:
                         "reason": "duplicate_media_file_size",
                         "existing_media": dup,
                     }
+            except TaskCancelled:
+                raise
             except Exception as e:
                 print(f"排重检查异常，继续执行上传: {e}")
 
@@ -1582,6 +1635,7 @@ class RobustEmosVideoUploader:
                 # 重新获取上传凭证
                 step2_result = self.step2_get_upload_token(file_path_obj, file_storage)
 
+            self._check_cancel()
             # 检查是否因为资源已存在而跳过
             if step2_result.get("message") == "此资源您之前上传过":
                 print(f"检测到文件已存在，跳过后续上传步骤。")
@@ -1611,6 +1665,7 @@ class RobustEmosVideoUploader:
                 file_path_obj, step2_result, cache_key=cache_key, resume_from_cache=enable_resume
             )
 
+            self._check_cancel()
             # 如果 step3 失败且使用了缓存（file_id 可能过期），清除缓存并重试
             if not upload_success and cache_data and cache_data.get("step2_result"):
                 print(f"\n⚠ 使用缓存的 file_id 上传失败，可能是 file_id 已过期")
@@ -1619,6 +1674,7 @@ class RobustEmosVideoUploader:
                 print("\n=== 步骤2（重试）: 获取上传凭证 ===")
                 step2_result = self.step2_get_upload_token(file_path_obj, file_storage)
 
+                self._check_cancel()
                 if step2_result.get("message") == "此资源您之前上传过":
                     print(f"检测到文件已存在，跳过后续上传步骤。")
                     if cache_key:
@@ -1641,6 +1697,7 @@ class RobustEmosVideoUploader:
                     file_path_obj, step2_result, cache_key=cache_key, resume_from_cache=enable_resume
                 )
 
+            self._check_cancel()
             if not upload_success:
                 print("上传未完成，无法进行步骤4")
                 # 报告上传失败
@@ -1658,6 +1715,9 @@ class RobustEmosVideoUploader:
                 return None
 
             print("\n=== 步骤4: 确认上传完成 ===")
+            # 确认上架请求与取消互斥，避免已发布却被标记成取消。
+            if begin := getattr(self, "begin_confirmation", None):
+                begin()
             step4_result = self.step4_confirm_upload(file_id, item_type, item_id)
 
             print(f"\n=== 上传完成 ===")
@@ -1682,6 +1742,8 @@ class RobustEmosVideoUploader:
 
             return step4_result
 
+        except TaskCancelled:
+            raise
         except Exception as e:
             print(f"上传失败: {e}")
 

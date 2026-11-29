@@ -7,6 +7,7 @@
 import logging
 import re
 import threading
+import time
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,20 @@ def _persist_apply(state, config):
         config = normalize_config(config)
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    saved = state.get_saved_config()
+    for section, values in config.items():
+        if not isinstance(values, dict) or section.split(".")[:2] != [
+            "downloader",
+            "qbittorrent",
+        ]:
+            continue
+        previous = saved.get(section, {})
+        if "monitor_resume_after" in previous:
+            values.setdefault("monitor_resume_after", previous["monitor_resume_after"])
+        if previous.get("monitor_downloads", True) is False and values.get(
+            "monitor_downloads", True
+        ):
+            values["monitor_resume_after"] = int(time.time())
     path = state.get_config_path()
     if path:
         update_config(config, path)

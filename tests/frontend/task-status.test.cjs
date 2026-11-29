@@ -37,17 +37,23 @@ for (const [status, label, tone] of [
     ['queued', '队列中', 'warning'], ['processing', '处理中', 'warning'],
     ['uploading', '上传中', 'warning'], ['completed', '已完成', 'success'],
     ['failed', '上传失败', 'danger'], ['skipped', '已跳过', 'muted'],
+    ['cancelling', '取消中', 'warning'], ['cancelled', '已取消', 'muted'],
 ]) {
     for (const source of ['HTTP', 'WebSocket']) {
         test(`${source} 最近活动 ${label} 使用 ${tone}`, async () => {
-            const item = { status, path: '/input/film.mkv', failure_count: 0 };
-            const p = page([item]);
-            if (source === 'HTTP') await p.run('updateRecentActivity()');
-            else p.run(`handleDashboardUpdate({recent:{items:${JSON.stringify([item])},total:1}})`);
-            const html = p.run('el.recentActivity.innerHTML');
-            assert.match(html, new RegExp('activity-dot-' + tone));
-            assert.match(html, new RegExp('activity-status-' + tone));
-            assert.ok(html.includes(label));
+            const { setup } = await import('./recent_activity.mjs');
+            const { context, nodes } = setup();
+            const data = { items: [{ id: 1, status, path: '/input/film.mkv', failure_count: 0 }], total: 1 };
+            if (source === 'HTTP') {
+                context.loadRecentActivityPaginated = async () => data;
+                await context.updateRecentActivity();
+            } else {
+                context.handleDashboardUpdate({recent: data});
+            }
+            const { dot, status: badge } = nodes.recentActivity.children[0].activityCells;
+            assert.ok(dot.classList.contains('activity-dot-' + tone));
+            assert.ok(badge.classList.contains('activity-status-' + tone));
+            assert.ok(badge.textContent.includes(label));
         });
     }
 }
@@ -59,6 +65,40 @@ test('已跳过标签请求独立分页状态，不混入已完成', async () =>
     assert.ok(p.requests[0].includes('status=skipped'));
     assert.match(p.run('el.taskList.innerHTML'), /已跳过/);
     assert.doesNotMatch(p.run('el.taskList.innerHTML'), /已完成|上传失败|retryTrackedTask/);
+});
+
+test('队列和处理中可以取消，确认后发送取消请求', async () => {
+    const items = [
+        {id: 1, status: 'uploading'},
+        {id: 2, status: 'cancelling'},
+        {id: 3, status: 'finalizing'},
+    ].map(item => ({path: '/input/film.mkv', targets: 'emos', failure_count: 0, ...item}));
+    const p = page(items);
+    await p.run("state.currentTab = 'processing'; updateTaskList()");
+    assert.match(p.requests[0], /status=active_processing/);
+    const html = p.run('el.taskList.innerHTML');
+    assert.match(html, /cancelTrackedTask\(1\)/);
+    assert.match(html, /取消中/);
+    assert.doesNotMatch(html, /cancelTrackedTask\([23]\)/);
+    await p.run(`showConfirm = (title, description, confirm) => confirm(); cancelTrackedTask(1)`);
+    assert.equal(p.requests[1], '/api/tasks/1/cancel');
+    assert.equal(p.methods[1], 'POST');
+
+    const queued = page([{...items[0], status: 'queued'}]);
+    await queued.run("state.currentTab = 'queued'; updateTaskList()");
+    assert.match(queued.requests[0], /status=queued/);
+    assert.match(queued.run('el.taskList.innerHTML'), /cancelTrackedTask\(1\)/);
+});
+
+test('已取消任务可回查，上传后操作显示暂停移动或删除', async () => {
+    const p = page([{id: 1, path: '/input/film.mkv', status: 'cancelled', targets: 'emos', failure_count: 0}]);
+    await p.run("state.currentTab = 'cancelled'; updateTaskList()");
+    assert.match(p.requests[0], /status=cancelled/);
+    const html = p.run('el.taskList.innerHTML');
+    assert.match(html, /已取消/);
+    assert.doesNotMatch(html, /cancelTrackedTask|retryTrackedTask/);
+    assert.equal(p.run("postUploadLabel({kind:'move',status:'blocked_by_cancel'})"), '含已取消的上传，暂不移动');
+    assert.equal(p.run("postUploadLabel({kind:'delete',status:'blocked_by_cancel'})"), '含已取消的上传，暂不删除');
 });
 
 test('排重进度展示已跳过并在终态后移除', () => {

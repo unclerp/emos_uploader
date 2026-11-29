@@ -221,6 +221,7 @@
                     <div class="tab" data-tab="processing">处理中</div>
                     <div class="tab" data-tab="completed">已完成</div>
                     <div class="tab" data-tab="skipped">已跳过</div>
+                    <div class="tab" data-tab="cancelled">已取消</div>
                     <div class="tab" data-tab="failed">失败与重试</div>
                     <div class="tab" data-tab="post-upload">上传后操作</div>
                 </div>
@@ -557,8 +558,8 @@
                         <button class="btn btn-primary btn-sm" id="addDownloaderConfigBtn">+ 添加下载器</button>
                     </div>
                     <div class="table-container">
-                        <table><thead><tr><th>名称</th><th>类型</th><th>主机</th><th>端口</th><th>用户名</th><th>RPC 地址</th><th>操作</th></tr></thead>
-                            <tbody id="downloader-config-list"><tr><td colspan="7"><div class="empty-state"><p>暂无配置</p></div></td></tr></tbody>
+                        <table><thead><tr><th>名称</th><th>类型</th><th>主机</th><th>端口</th><th>用户名</th><th>RPC 地址</th><th>监控</th><th>操作</th></tr></thead>
+                            <tbody id="downloader-config-list"><tr><td colspan="8"><div class="empty-state"><p>暂无配置</p></div></td></tr></tbody>
                         </table>
                     </div>
                 </div>
@@ -709,6 +710,6 @@
     <script src="/static/api.js?v=5cf95359c451"></script>
     <script src="/static/ui.js?v=c30b1b20de40"></script>
     <script src="/static/rules.js?v=d1c9529d32bf"></script>
-    <script src="/static/app.js?v=ed9e787ca59c"></script>
+    <script src="/static/app.js?v=3c11296a3481"></script>
 </body>
 </html>

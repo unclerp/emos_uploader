@@ -32,6 +32,8 @@ class QBittorrentMonitor(DownloaderMonitor):
         password: str = "adminadmin",
         supported_extensions: tuple = (".mp4", ".mkv", ".avi", ".mov", ".wmv", ".strm"),
         path_mappings: Optional[Dict[str, str]] = None,
+        monitor_downloads: bool = True,
+        monitor_resume_after: int = 0,
     ):
         """
         Initialize the qBittorrent monitor.
@@ -50,6 +52,8 @@ class QBittorrentMonitor(DownloaderMonitor):
         self.password = password
         self.supported_extensions = supported_extensions
         self.path_mappings = path_mappings or {}
+        self.monitor_downloads = monitor_downloads
+        self.monitor_resume_after = monitor_resume_after
         self.session = requests.Session()  # 使用 Session 管理 Cookie
         # 本地路径 -> (种子哈希, 文件索引, qB 原始路径)，只记录来源。
         self._file_sources = {}
@@ -460,11 +464,18 @@ class QBittorrentMonitor(DownloaderMonitor):
         post_upload = getattr(self, "post_upload", None)
         if post_upload:
             post_upload.reconcile(torrents)
+        if not self.monitor_downloads:
+            return
         for torrent in torrents:
             if self._stop_event.is_set():
                 break
             if not self._torrent_ready(torrent):
                 continue
+            if self.monitor_resume_after:
+                completed = torrent.get("completion_on")
+                # qB 的时间戳只有秒级精度，恢复当秒无法确认先后时不自动接收。
+                if type(completed) is not int or completed <= self.monitor_resume_after:
+                    continue
             torrent_hash = torrent.get("hash")
             if not torrent_hash:
                 continue

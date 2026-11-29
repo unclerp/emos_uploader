@@ -409,11 +409,14 @@ def _config_to_dict(config: configparser.ConfigParser) -> Dict[str, Any]:
         if section not in DEFAULT_CONFIG:
             config_dict[section] = {}
             for key, value in config[section].items():
-                config_dict[section][key] = (
-                    parse_path_mappings(value)
-                    if section.startswith("downloader.") and key == "path_mappings"
-                    else value
-                )
+                if section.startswith("downloader."):
+                    if key == "path_mappings":
+                        value = parse_path_mappings(value)
+                    elif key == "monitor_downloads":
+                        value = config[section].getboolean(key)
+                    elif key == "monitor_resume_after":
+                        value = config[section].getint(key)
+                config_dict[section][key] = value
 
     # 特殊处理 manual_rules 节中的规则配置
     if "manual_rules" in config_dict and "manual_rules" in config:

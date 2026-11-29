@@ -12,6 +12,9 @@ function page({ saveError = null, applied = true, deleteApplied = true } = {}) {
         dlType: 'qbittorrent', dlName: 'QB2', dlHost: '172.17.0.1', dlPort: '10499',
         dlUser: 'test-user', dlPass: 'test-password', dlRpcUrl: '',
     }).map(([key, value]) => [key, { value }]));
+    fields.dlMonitor = { checked: true };
+    fields.dlMonitorGroup = { hidden: false };
+    fields.dlType.addEventListener = (_, listener) => { fields.dlType.change = listener; };
     const sandbox = {
         window: {}, console, localStorage: { getItem: () => 'test-token', removeItem() {} },
         document: { addEventListener() {}, getElementById: id => fields[id] },
@@ -80,6 +83,7 @@ for (const kind of ['qbittorrent', 'aria2']) {
         assert.equal(p.requests[0].body.section, 'downloader.' + kind);
         assert.equal(p.requests[0].body.values.rpc_url,
             'http://172.17.0.1:10499' + (kind === 'qbittorrent' ? '/api/v2' : '/jsonrpc'));
+        assert.equal(p.requests[0].body.values.monitor_downloads, kind === 'qbittorrent' ? true : undefined);
         assert.equal(p.toasts.at(-1).kind, 'success');
         assert.equal(p.sandbox.closed, true);
     });
@@ -87,10 +91,33 @@ for (const kind of ['qbittorrent', 'aria2']) {
 
 test('编辑同类型只更新原节', async () => {
     const p = page();
-    p.sandbox.editDownloaderConfig({ section: 'downloader.qbittorrent', type: 'qbittorrent' });
+    p.sandbox.editDownloaderConfig({ section: 'downloader.qbittorrent.archive' });
+    const form = vm.runInContext('el.modalBody.innerHTML', p.sandbox);
+    assert.match(form, /id="dlMonitor" checked/);
+    assert.match(form, /<label for="dlMonitor">监控<\/label>/);
+    assert.match(form, /aria-describedby="dlMonitor-help"/);
+    assert.match(form, /恢复后不会补传暂停期间完成的任务/);
+    p.fields.dlMonitor.checked = false;
     await p.submit();
+    assert.equal(p.requests[0].body.section, 'downloader.qbittorrent.archive');
+    assert.equal(p.requests[0].body.values.monitor_downloads, false);
     assert.equal(p.requests.filter(r => r.method === 'DELETE').length, 0);
     assert.equal(p.toasts.at(-1).kind, 'success');
+});
+
+test('暂停的 qB 显示未选中的监控开关和已暂停状态', () => {
+    const p = page();
+    const paused = { section: 'downloader.qbittorrent', monitor_downloads: 'False' };
+    p.sandbox.editDownloaderConfig(paused);
+    assert.match(vm.runInContext('el.modalBody.innerHTML', p.sandbox), /id="dlMonitor">/);
+    p.sandbox.renderDownloaderConfigs([paused]);
+    assert.match(vm.runInContext('el.downloaderConfigList.innerHTML', p.sandbox), /已暂停/);
+    p.fields.dlType.value = 'aria2';
+    p.fields.dlType.change();
+    assert.equal(p.fields.dlMonitorGroup.hidden, true);
+    p.fields.dlType.value = 'qbittorrent';
+    p.fields.dlType.change();
+    assert.equal(p.fields.dlMonitorGroup.hidden, false);
 });
 
 test('修改已有下载器类型，在新配置应用成功后才删除旧节', async () => {

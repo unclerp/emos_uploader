@@ -310,6 +310,57 @@ def test_api_invalid_config_does_not_touch_ini(tmp_path, monkeypatch):
     state.apply_config.assert_not_called()
 
 
+def test_qb_monitor_pause_resume_saves_cutoff_and_keeps_other_downloaders(
+    tmp_path, monkeypatch
+):
+    from video_organizer.core.downloader.factory import DownloaderMonitorFactory
+
+    path = tmp_path / "config.ini"
+    section = "downloader.qbittorrent"
+    other = "downloader.qbittorrent.archive"
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config[section] = {"host": "qb"}
+    config[other] = {"host": "archive-qb"}
+    update_config(config, str(path))
+    state = MagicMock()
+    state.get_saved_config.side_effect = lambda: load_config(str(path))
+    state.get_config_path.return_value = path
+    state.apply_config.return_value = {"applied": True, "message": "已应用"}
+    monkeypatch.setattr(routes, "get_state_manager", lambda: state)
+    clock = SimpleNamespace(time=lambda: 1000.25)
+    monkeypatch.setattr(routes, "time", clock)
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/config")
+
+    def monitor_from_last_apply():
+        config = state.apply_config.call_args.args[0]
+        settings = next(d for d in config["downloaders"] if d["host"] == "qb")
+        return DownloaderMonitorFactory.create_monitor("qbittorrent", None, settings)
+
+    with TestClient(app) as client:
+        for enabled in (False, True):
+            result = client.put(
+                "/api/config/section",
+                json={"section": section, "values": {"monitor_downloads": enabled}},
+            )
+            assert result.status_code == 200
+            assert result.json()["applied"]
+            monitor = monitor_from_last_apply()
+            assert monitor.monitor_downloads is enabled
+            assert monitor.monitor_resume_after == (1000 if enabled else 0)
+        clock.time = lambda: 1100
+        result = client.put(
+            "/api/config/section",
+            json={"section": section, "values": {"name": "renamed"}},
+        )
+        assert result.status_code == 200
+        assert monitor_from_last_apply().monitor_resume_after == 1000
+
+    saved = load_config(str(path))
+    assert saved[section]["monitor_resume_after"] == 1000
+    assert saved[other] == {"host": "archive-qb"}
+
+
 def test_llm_database_save_triggers_auto_application(monkeypatch):
     state = MagicMock()
     state.get_saved_config.return_value = copy.deepcopy(DEFAULT_CONFIG)

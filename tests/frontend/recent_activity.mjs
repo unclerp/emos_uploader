@@ -6,7 +6,7 @@ import vm from 'node:vm';
 const source = await readFile(new URL('../../src/video_organizer/web/static/app.js', import.meta.url), 'utf8');
 const css = await readFile(new URL('../../src/video_organizer/web/static/app.css', import.meta.url), 'utf8');
 
-function setup() {
+export function setup() {
     const mutations = [];
     let now = Date.parse('2026-11-27T12:00:00Z');
     class Element {

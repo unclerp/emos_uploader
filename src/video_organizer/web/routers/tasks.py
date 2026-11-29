@@ -535,6 +535,22 @@ async def websocket_dashboard(websocket: WebSocket):
             pass
 
 
+@router.post("/{task_id}/cancel")
+def request_task_cancellation(task_id: int):
+    state = get_state_manager()
+    handler = state.get_video_handler()
+    if handler is None:
+        raise HTTPException(status_code=503, detail="系统未就绪")
+    try:
+        status = handler.request_task_cancellation(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if status is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    state.notify_dashboard_update()
+    return {"success": True, "status": status}
+
+
 @router.post("/retry")
 async def retry_failed_task(request: RetryRequest):
     """

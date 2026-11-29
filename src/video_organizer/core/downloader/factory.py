@@ -70,6 +70,8 @@ class DownloaderMonitorFactory:
                 rpc_url=rpc_url,
                 username=config.get("username", "admin"),
                 password=config.get("password", "adminadmin"),
+                monitor_downloads=config.get("monitor_downloads", True),
+                monitor_resume_after=config.get("monitor_resume_after", 0),
                 supported_extensions=config.get(
                     "supported_extensions",
                     (".mp4", ".mkv", ".avi", ".mov", ".wmv", ".strm"),

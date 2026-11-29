@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 from video_organizer.database import session, operations as ops
 from video_organizer.database.models import TaskHistory, UploadTask
 from video_organizer.database.task_tracking import (
+    TaskCancelled,
+    check_cancellation,
     prepare_task,
     get_attempts,
     migrate_history,
@@ -184,6 +186,7 @@ def handler():
     h._uploading_files = set()
     h._processing_files = set()
     h._queued_files = set()
+    h._cancelled_queue_files = {}
     h._failed_files = {}
     h._queue_lock = threading.Lock()
     h._use_queue = True
@@ -434,3 +437,38 @@ def test_skipped_result_available_in_paginated_api_and_attempt_history(api, file
         client.get(f"/tasks/history/{task}").json()["attempts"][0]["status"]
         == "skipped"
     )
+
+
+def test_cancel_queued_task_prevents_automatic_readmission(api, file):
+    client, h = api
+    assert h.force_process_file(file)
+    _, _, task = h._upload_queue.queue[0]
+    assert client.post(f"/tasks/{task}/cancel").json()["status"] == "cancelled"
+    assert client.post(f"/tasks/{task}/cancel").json()["status"] == "cancelled"
+    assert h._cancelled_queue_files == {file: task}
+    assert client.get("/tasks/list?status=queued").json()["total"] == 0
+    assert client.get("/tasks/list?status=cancelled").json()["total"] == 1
+    assert [row["status"] for row in get_attempts(task)["attempts"]] == ["cancelled"]
+    with pytest.raises(TaskCancelled):
+        prepare_task(file, ["emos"], allow_cancelled=False)
+    assert not h._process_file_internal(file, tracking_task_id=task)
+    assert ops.get_task_counts()["failed"] == 0
+
+
+def test_cancel_upload_and_confirmation_are_mutually_exclusive(api, file):
+    client, _ = api
+    task = prepare_task(file, ["emos"], status="uploading")
+    assert client.post(f"/tasks/{task}/cancel").json()["status"] == "cancelling"
+    assert not set_task_status(task, "finalizing")
+    assert client.get("/tasks/list?status=active_processing").json()["total"] == 1
+    with pytest.raises(TaskCancelled):
+        check_cancellation(task)
+    result(file, task, "failed")
+    assert get_attempts(task)["task"]["status"] == "cancelled"
+    assert get_attempts(task)["task"]["failure_count"] == 0
+    assert client.get("/tasks/list?status=active_processing").json()["total"] == 0
+    assert prepare_task(file, ["emos"], task, status="uploading") == task
+    assert set_task_status(task, "finalizing")
+    assert client.post(f"/tasks/{task}/cancel").status_code == 409
+    result(file, task, "completed")
+    assert get_attempts(task)["task"]["status"] == "completed"

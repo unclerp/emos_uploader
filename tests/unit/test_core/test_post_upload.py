@@ -29,6 +29,7 @@ from video_organizer.database.models import (
     TaskHistory,
 )
 from video_organizer.database.task_tracking import (
+    cancel_task,
     get_attempts,
     prepare_task,
     recover_interrupted,
@@ -133,6 +134,36 @@ def test_failed_video_blocks_move_and_does_not_hide_upload_failure(env):
     assert get_attempts(task)["task"]["status"] == "failed"
     env.qb.session.post.assert_not_called()
     assert action()["status"] == "waiting"
+
+
+@pytest.mark.parametrize("kind,endpoint", [("move", "setLocation"), ("delete", "delete")])
+def test_cancelled_video_blocks_torrent_action_until_manually_uploaded(env, kind, endpoint):
+    env.qb.post_upload = QBPostUpload(
+        env.qb, env.h, {"post_upload_action": kind, "post_upload_move_path": "/qb/archive"}
+    )
+    first, second = accept(env)
+    finish(env, first)
+    path, _, task = second
+    assert cancel_task(task)[0] == "cancelled"
+    env.h._queued_files.discard(path)
+    env.h._processing_files.discard(path)
+    env.qb._file_sources.clear()
+    env.qb._poll_once()
+    env.qb.session.post.assert_not_called()
+    assert action()["status"] == "blocked_by_cancel"
+    assert env.h._upload_queue.empty()
+    assert Path(path).is_file()
+    # 找不到运行时路径关联时，旧的回退删除也必须交给整种子规则。
+    env.h._file_downloader_map.clear()
+    env.h.path_mappings = {}
+    env.h.downloaders = [env.qb]
+    assert not env.h._cleanup_download_task(first[0])
+    assert not env.h._force_cleanup_download_task(first[0])
+    env.qb.session.post.assert_not_called()
+    assert prepare_task(path, ["emos"], task) == task
+    finish(env, second)
+    env.qb._poll_once()
+    assert env.qb.session.post.call_args.args[0].endswith(f"/{endpoint}")
 
 
 def test_unselected_videos_and_non_video_files_do_not_block(env):

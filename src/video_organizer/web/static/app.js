@@ -358,62 +358,39 @@ async function loadTasks() {
     } catch (e) { if (!e.message.includes('登录已过期')) console.error('加载任务失败:', e); }
 }
 
+let taskListRequestId = 0;
+
 async function updateTaskList() {
+    const requestId = ++taskListRequestId;
     const tab = state.currentTab;
     const canRetry = tab === 'failed' && el.taskIssueFilter.value === 'failed';
     el.clearFailedBtn.style.display = canRetry ? 'inline-flex' : 'none';
     el.retryAllBtn.style.display = canRetry ? 'inline-flex' : 'none';
     if (tab === 'post-upload') {
-        await updatePostUploadList();
+        await updatePostUploadList(requestId);
         return;
     }
-    const isLiveTab = tab === 'queued' || tab === 'processing';
-
-    if (isLiveTab) {
-        // 实时标签页（队列中/处理中）：使用 state 数据，无分页
-        let files = [];
-        let statusBadge = '';
-        if (tab === 'queued') {
-            files = state.tasks.queued.map(f => ({ path: f }));
-            statusBadge = '<span class="badge badge-info">队列中</span>';
-        } else {
-            files = state.tasks.processing.map(f => ({ path: f }));
-            statusBadge = '<span class="badge badge-warning">处理中</span>';
-        }
-        if (files.length === 0) {
-            el.taskList.innerHTML = `<tr><td colspan="4"><div class="empty-state"><p>暂无数据</p></div></td></tr>`;
-        } else {
-            el.taskList.innerHTML = files.map(file => `<tr>
-                <td class="col-path" style="font-family:monospace;font-size:0.8125rem">${escapeHtml(file.path)}</td>
-                <td class="col-status">${statusBadge}</td>
-                <td class="col-time" style="color:var(--text-muted)">-</td>
-                <td class="col-actions"></td>
-            </tr>`).join('');
-        }
-        if (el.taskPagination) el.taskPagination.style.display = 'none';
-        return;
-    }
-
-    // 已完成/失败：使用分页 API
+    const status = tab === 'failed' ? el.taskIssueFilter.value : tab === 'processing' ? 'active_processing' : tab;
     try {
-        const data = await loadTaskListPaginated(state.taskPage, state.taskPageSize, tab === 'failed' ? el.taskIssueFilter.value : tab, state.taskSearch);
+        const data = await loadTaskListPaginated(state.taskPage, state.taskPageSize, status, state.taskSearch);
+        if (requestId !== taskListRequestId) return;
         const items = data.items || [];
         state.taskTotal = data.total || 0;
+        state.visibleTasks = Object.fromEntries(items.map(item => [item.id, item]));
 
         if (items.length === 0) {
             el.taskList.innerHTML = `<tr><td colspan="4"><div class="empty-state"><p>暂无数据</p></div></td></tr>`;
         } else {
-            state.visibleTasks = Object.fromEntries(items.map(item => [item.id, item]));
             el.taskList.innerHTML = items.map(file => `<tr>
                 <td class="col-path" style="font-family:monospace;font-size:0.8125rem">${escapeHtml(file.path)}<br><small>目标：${escapeHtml(file.targets === 'unknown' ? '历史记录（目标未知）' : file.targets)}</small></td>
                 <td class="col-status"><span class="badge ${file.status === 'skipped' ? 'badge-info' : 'badge-' + activityStatusTone(file.status)}">${taskStatusLabel(file)}</span>${file.error ? `<br><small>${escapeHtml(file.error)}</small>` : ''}<br><small>已尝试 ${file.attempt_count} 次 · 失败 ${file.failure_count} 次</small></td>
                 <td class="col-time">${formatRelativeTime(file.time)}</td>
-                <td class="col-actions"><button class="btn btn-secondary btn-sm" onclick="showTaskHistory(${file.id})">尝试历史</button>${file.status === 'failed' ? `<button class="btn btn-primary btn-sm" onclick="retryTrackedTask(${file.id})">重试</button><button class="btn btn-danger btn-sm" onclick="clearTrackedTask(${file.id})">清除</button>` : ''}</td>
+                <td class="col-actions"><button class="btn btn-secondary btn-sm" onclick="showTaskHistory(${file.id})">尝试历史</button>${['queued', 'processing', 'uploading'].includes(file.status) ? `<button class="btn btn-danger btn-sm" onclick="cancelTrackedTask(${file.id})">取消</button>` : ''}${file.status === 'failed' ? `<button class="btn btn-primary btn-sm" onclick="retryTrackedTask(${file.id})">重试</button><button class="btn btn-danger btn-sm" onclick="clearTrackedTask(${file.id})">清除</button>` : ''}</td>
             </tr>`).join('');
         }
         updateTaskPagination(data);
     } catch (e) {
-        if (!e.message.includes('登录已过期')) {
+        if (requestId === taskListRequestId && !e.message.includes('登录已过期')) {
             el.taskList.innerHTML = `<tr><td colspan="4"><div class="empty-state"><p>加载失败</p></div></td></tr>`;
         }
     }
@@ -422,13 +399,15 @@ async function updateTaskList() {
 function postUploadLabel(action) {
     const operation = action.kind === 'move' ? '移动' : '删除';
     return {waiting:'等待整种子上传完成', moving:'上传完成，移动中', deleting:'上传完成，删除中',
-        moved:'上传完成，已移动', deleted:'上传完成，已删除', failed:`上传完成，${operation}失败`}[action.status] || action.status;
+        moved:'上传完成，已移动', deleted:'上传完成，已删除', failed:`上传完成，${operation}失败`,
+        blocked_by_cancel:`含已取消的上传，暂不${operation}`}[action.status] || action.status;
 }
 
-async function updatePostUploadList() {
+async function updatePostUploadList(requestId) {
     try {
         const params = new URLSearchParams({page:state.taskPage, page_size:state.taskPageSize, search:state.taskSearch});
         const data = await apiRequest(`/tasks/post-upload?${params}`);
+        if (requestId !== taskListRequestId) return;
         state.taskTotal = data.total || 0;
         el.taskList.innerHTML = (data.items || []).map(item => `<tr>
             <td class="col-path">${escapeHtml(item.torrent_name || item.torrent_hash)}<br><small>${escapeHtml(item.torrent_hash)}</small>${item.kind === 'move' ? `<br><small>移动到：${escapeHtml(item.destination)}</small>` : ''}</td>
@@ -438,6 +417,7 @@ async function updatePostUploadList() {
         </tr>`).join('') || '<tr><td colspan="4"><div class="empty-state"><p>暂无上传后操作</p></div></td></tr>';
         updateTaskPagination(data);
     } catch (e) {
+        if (requestId !== taskListRequestId) return;
         el.taskList.innerHTML = '<tr><td colspan="4"><div class="empty-state"><p>加载失败</p></div></td></tr>';
     }
 }
@@ -446,7 +426,7 @@ async function retryPostUploadAction(id) {
     try {
         await apiRequest(`/tasks/post-upload/${id}/retry`, {method:'POST'});
         showToast('已安排重试上传后操作，不会重新上传文件', 'success');
-        await updatePostUploadList();
+        await updateTaskList();
     } catch (e) { showToast(`重试未提交：${e.message}`, 'error'); }
 }
 
@@ -1548,7 +1528,7 @@ async function loadDownloaderConfigs() {
         const config = await loadConfigFromApi();
         const downloaders = Object.keys(config || {})
             .filter(k => k.startsWith('downloader.'))
-            .map(k => ({ section: k, type: k.replace('downloader.', ''), ...config[k] }));
+            .map(k => ({ section: k, type: k.split('.')[1], ...config[k] }));
         renderDownloaderConfigs(downloaders);
     } catch (e) {
         if (!e.message.includes('登录已过期')) console.error('加载下载器配置失败:', e);
@@ -1557,18 +1537,27 @@ async function loadDownloaderConfigs() {
 
 const RPC_PATHS = { aria2:'/jsonrpc', qbittorrent:'/api/v2', transmission:'/transmission/rpc', rtorrent:'/RPC2', deluge:'/json' };
 
+function downloaderSettingEnabled(value) {
+    return !['false', '0', 'no', 'off'].includes(String(value).trim().toLowerCase());
+}
+
 function renderDownloaderConfigs(downloaders) {
     if (!downloaders.length) {
-        el.downloaderConfigList.innerHTML = `<tr><td colspan="7"><div class="empty-state"><p>暂无配置</p></div></td></tr>`;
+        el.downloaderConfigList.innerHTML = `<tr><td colspan="8"><div class="empty-state"><p>暂无配置</p></div></td></tr>`;
         return;
     }
     el.downloaderConfigList.innerHTML = downloaders.map(d => {
         const name = d.name || d.type || d.section.replace('downloader.', '');
-        const type = d.type || d.section.replace('downloader.', '');
+        const type = d.type || d.section.split('.')[1];
         const host = d.host || '-';
         const port = d.port || '-';
         const user = d.username || '-';
         const rpc = d.rpc_url || (host !== '-' && port !== '-' ? `http://${host}:${port}${RPC_PATHS[type] || ''}` : '-');
+        let monitorStatus = '—';
+        if (type === 'qbittorrent') {
+            if (!downloaderSettingEnabled(d.enabled)) monitorStatus = '已停用';
+            else monitorStatus = downloaderSettingEnabled(d.monitor_downloads) ? '监控中' : '已暂停';
+        }
         return `<tr>
             <td><strong>${escapeHtml(name)}</strong></td>
             <td>${escapeHtml(type)}</td>
@@ -1576,6 +1565,7 @@ function renderDownloaderConfigs(downloaders) {
             <td>${escapeHtml(port)}</td>
             <td>${escapeHtml(user)}</td>
             <td style="font-size:0.75rem;font-family:monospace;max-width:220px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(rpc)}</td>
+            <td>${monitorStatus}</td>
             <td><div class="btn-cell">
                 <button class="save-btn" onclick='editDownloaderConfig(${JSON.stringify(d).replace(/'/g,"&#39;")})'>编辑</button>
                 <button class="del-btn" onclick="deleteDownloaderConfig('${escapeHtml(d.section)}')">删除</button>
@@ -1586,7 +1576,7 @@ function renderDownloaderConfigs(downloaders) {
 
 function editDownloaderConfig(data) {
     const section = data.section;
-    const type = data.type || section.replace('downloader.', '');
+    const type = data.type || section.split('.')[1];
     el.modalTitle.textContent = '编辑下载器 — ' + type;
     el.modalBody.innerHTML = `
         <form id="downloaderForm" onsubmit="return false">
@@ -1599,6 +1589,13 @@ function editDownloaderConfig(data) {
                     <option value="rtorrent" ${type==='rtorrent'?'selected':''}>rTorrent</option>
                     <option value="deluge" ${type==='deluge'?'selected':''}>Deluge</option>
                 </select>
+            </div>
+            <div class="form-group" id="dlMonitorGroup"${type === 'qbittorrent' ? '' : ' hidden'}>
+                <div class="form-label-row">
+                    <input type="checkbox" role="switch" id="dlMonitor"${downloaderSettingEnabled(data.monitor_downloads) ? ' checked' : ''}>
+                    <label for="dlMonitor">监控</label>
+                    ${renderFieldHelp('dlMonitor', '监控', '自动接收 qB 下载完成的任务。关闭后，已入队任务继续处理；恢复后不会补传暂停期间完成的任务。')}
+                </div>
             </div>
             <div class="form-group">
                 <label class="form-label">名称（标识）</label>
@@ -1629,10 +1626,19 @@ function editDownloaderConfig(data) {
             </div>
         </form>
     `;
+    const typeInput = document.getElementById('dlType');
+    const monitorInput = document.getElementById('dlMonitor');
+    const monitorGroup = document.getElementById('dlMonitorGroup');
+    if (typeInput && monitorGroup) {
+        typeInput.addEventListener('change', () => {
+            monitorGroup.hidden = typeInput.value !== 'qbittorrent';
+        });
+    }
     el.modalConfirmBtn.textContent = '保存';
     el.modalConfirmBtn.onclick = async () => {
         const newType = document.getElementById('dlType').value;
         const values = {};
+        if (newType === 'qbittorrent') values.monitor_downloads = monitorInput.checked;
         const name = document.getElementById('dlName').value.trim();
         const host = document.getElementById('dlHost').value.trim();
         const port = document.getElementById('dlPort').value.trim();
@@ -1647,7 +1653,8 @@ function editDownloaderConfig(data) {
         if (rpc) { values.rpc_url = rpc; }
         else if (host && port) { values.rpc_url = `http://${host}:${port}${RPC_PATHS[newType] || ''}`; }
         try {
-            let result = await saveConfigToApi('downloader.' + newType, values);
+            const targetSection = section && newType === type ? section : 'downloader.' + newType;
+            let result = await saveConfigToApi(targetSection, values);
             // 新增没有旧配置节；只有编辑并成功应用新类型时才移除旧节。
             if (result.applied !== false && section && newType !== type) {
                 result = await deleteConfigSectionApi(section);
@@ -2469,7 +2476,7 @@ async function runRecycleClean(provider, dryRun) {
 
 
 function activityStatusTone(status) {
-    return {completed: 'success', failed: 'danger', queued: 'warning', processing: 'warning', uploading: 'warning', skipped: 'muted'}[status] || 'muted';
+    return {completed: 'success', failed: 'danger', queued: 'warning', processing: 'warning', uploading: 'warning', cancelling: 'warning', finalizing: 'warning', skipped: 'muted'}[status] || 'muted';
 }
 
 function taskStatusLabel(task) {
@@ -2478,7 +2485,19 @@ function taskStatusLabel(task) {
     }
     if (task.status === 'skipped') return task.resolved ? '已跳过 · 已解决' : '已跳过';
     if (task.resolved) return '重试成功 · 已解决';
-    return {completed:'已完成', failed:task.failure_count > 1 ? '重试失败 · 未解决' : '上传失败 · 未解决', queued:task.failure_count ? '等待重试' : '队列中', processing:task.failure_count ? '重试处理中' : '处理中', uploading:task.failure_count ? '重试上传中' : '上传中'}[task.status] || task.status;
+    return {completed:'已完成', failed:task.failure_count > 1 ? '重试失败 · 未解决' : '上传失败 · 未解决', queued:task.failure_count ? '等待重试' : '队列中', processing:task.failure_count ? '重试处理中' : '处理中', uploading:task.failure_count ? '重试上传中' : '上传中', cancelling:'取消中', cancelled:'已取消', finalizing:'正在确认上传结果'}[task.status] || task.status;
+}
+function cancelTrackedTask(id) {
+    showConfirm('取消任务', '确认取消这个文件的上传任务？原文件和下载器里的种子会保留。', async () => {
+        try {
+            const result = await apiRequest(`/tasks/${id}/cancel`, {method:'POST'});
+            showToast(result.status === 'cancelling' ? '已请求取消，正在等待当前操作结束' : '任务已取消', 'success');
+            await updateTaskList();
+        } catch (e) {
+            showToast(e.message, 'error');
+            await updateTaskList();
+        }
+    }, '确认取消');
 }
 async function retryTrackedTask(id) {
     const task = state.visibleTasks[id];
@@ -2500,12 +2519,14 @@ async function showTaskHistory(id) {
         const data = await apiRequest(`/tasks/history/${id}`);
         el.modalTitle.textContent = taskStatusLabel(data.task);
         el.modalFooter.style.display = 'flex';
-        el.modalBody.innerHTML = `<p style="overflow-wrap:anywhere">${escapeHtml(data.task.path)}</p><p>目标：${escapeHtml(data.task.targets === 'unknown' ? '历史记录（目标未知）' : data.task.targets)}</p><p>共尝试 ${data.task.attempt_count} 次，失败 ${data.task.failure_count} 次</p><ol>${data.attempts.map((a, i) => `<li style="margin:12px 0">第 ${i+1} 次：${a.status === 'skipped' ? '已跳过' : a.status === 'completed' ? '成功' : '失败'} · ${escapeHtml(a.time ? new Date(a.time).toLocaleString() : '')}${a.error ? `<br><span style="overflow-wrap:anywhere">${escapeHtml(a.error)}</span>` : ''}</li>`).join('')}</ol>`;
+        const attemptLabels = {skipped:'已跳过', completed:'成功', cancelled:'已取消'};
+        el.modalBody.innerHTML = `<p style="overflow-wrap:anywhere">${escapeHtml(data.task.path)}</p><p>目标：${escapeHtml(data.task.targets === 'unknown' ? '历史记录（目标未知）' : data.task.targets)}</p><p>共尝试 ${data.task.attempt_count} 次，失败 ${data.task.failure_count} 次</p><ol>${data.attempts.map((a, i) => `<li style="margin:12px 0">第 ${i+1} 次：${attemptLabels[a.status] || '失败'} · ${escapeHtml(a.time ? new Date(a.time).toLocaleString() : '')}${a.error ? `<br><span style="overflow-wrap:anywhere">${escapeHtml(a.error)}</span>` : ''}</li>`).join('')}</ol>`;
         el.modalConfirmBtn.textContent = '关闭';
         el.modalConfirmBtn.onclick = hideModal;
         showModal();
     } catch (e) { showToast(`历史读取失败：${e.message}`, 'error'); }
 }
 window.retryTrackedTask = retryTrackedTask;
+window.cancelTrackedTask = cancelTrackedTask;
 window.clearTrackedTask = clearTrackedTask;
 window.showTaskHistory = showTaskHistory;

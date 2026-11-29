@@ -323,7 +323,9 @@ class StateManager:
             handler = self._video_handler
 
             # 获取队列状态
-            if hasattr(handler, "_upload_queue"):
+            if hasattr(handler, "_queued_files"):
+                status.queue_size = len(self.get_queued_files())
+            elif hasattr(handler, "_upload_queue"):
                 status.queue_size = handler._upload_queue.qsize()
 
             # 获取处理状态
@@ -360,7 +362,11 @@ class StateManager:
         try:
             handler = self._video_handler
             if hasattr(handler, "_queued_files"):
-                return list(handler._queued_files)
+                return list(
+                    handler._queued_files.difference(
+                        getattr(handler, "_cancelled_queue_files", set())
+                    )
+                )
         except Exception as e:
             self._logger.error(f"获取队列文件失败: {e}")
 

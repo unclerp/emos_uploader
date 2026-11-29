@@ -580,6 +580,7 @@ def task_result_text(path, status, error="", failures=0, attempts=1, targets="")
         "completed": "✅ 重试成功，原失败已解决" if failures else "✅ 上传成功",
         "skipped": "⏭️ 已跳过，原失败已解决" if failures else "⏭️ 已跳过",
         "failed": "❌ 重试失败，尚未解决" if failures > 1 else "❌ 上传失败",
+        "cancelled": "🛑 已取消",
     }
     event = {"completed": "success", "skipped": "skipped", "failed": "failure"}.get(
         status
@@ -594,19 +595,29 @@ def notify_task_result(
     config, task_id, path, status, error="", failures=0, attempts=1, targets=""
 ):
     text, event = task_result_text(path, status, error, failures, attempts, targets)
-    with get_dispatcher().lock:
-        get_dispatcher().latest_progress.pop(f"task:{task_id}", None)
-        get_dispatcher().latest_details.pop(f"task:{task_id}", None)
+    dispatcher = get_dispatcher()
+    scope = f"task:{task_id}"
+    with dispatcher.lock:
+        dispatcher.latest_progress.pop(scope, None)
+        dispatcher.latest_details.pop(scope, None)
     if compact(config):
         return (
-            get_dispatcher().failures.record(config, task_id)
+            dispatcher.failures.record(config, task_id)
             if status == "failed"
             else False
         )
     if event:
-        return get_dispatcher().submit(
-            config, f"task:{task_id}", text, terminal=True, event=event
-        )
+        return dispatcher.submit(config, scope, text, terminal=True, event=event)
+    if status == "cancelled" and enabled(config, "progress"):
+        with dispatcher.lock, get_session_local()() as db:
+            target = dispatcher.delivery_target(config)
+            row = db.get(TelegramDelivery, digest("\0".join((*target, scope))))
+            if row is None or row.terminal:
+                return False
+            dispatcher.stage(db, config, scope, text)
+            db.commit()
+        dispatcher.wake.set()
+        return True
     return False
 
 

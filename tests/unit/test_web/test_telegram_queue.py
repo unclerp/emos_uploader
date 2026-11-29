@@ -19,6 +19,7 @@ from video_organizer.database.models import (
     DownloadFileBinding,
 )
 from video_organizer.database.task_tracking import (
+    cancel_task,
     prepare_task,
     set_task_status,
     recover_interrupted,
@@ -434,6 +435,23 @@ def test_pending_seed_action_blocks_finish_but_remains_separate_notification(env
     ) in overview()["text"]
     separate = [r for r in deliveries() if r["scope"] == f"post-upload:{action_id}"]
     assert len(separate) == 1 and "上传后移动成功" in separate[0]["text"]
+
+
+def test_cancelled_upload_and_blocked_seed_allow_overview_to_finish(env):
+    now = datetime.now()
+    task = create(env, "file.mkv", "uploading")
+    bind_action(task)
+    assert cancel_task(task)[0] == "cancelling"
+    tick(env, now)
+    assert "取消中" in overview()["text"]
+    assert operations.record_task(str(env.root / "file.mkv"), "cancelled", task_id=task)
+    tick(env, now + timedelta(seconds=6))
+    tick(env, now + timedelta(seconds=12))
+    assert runs()[0]["finished_at"]
+    assert "本轮结束" in overview()["text"]
+    assert "已取消：1" in overview()["text"]
+    assert "被上传取消阻塞 1" in overview()["text"]
+    assert "上传失败：0" in overview()["text"]
 
 
 @pytest.mark.parametrize(

@@ -81,8 +81,22 @@ def _path(path):
     return str(PurePosixPath(path.replace("\\", "/")))
 
 
+def blocked_by_cancellation(db, action):
+    return (
+        db.query(UploadTask.id)
+        .join(DownloadFileBinding, DownloadFileBinding.task_id == UploadTask.id)
+        .filter(
+            DownloadFileBinding.downloader_key == action.downloader_key,
+            DownloadFileBinding.torrent_hash == action.torrent_hash,
+            UploadTask.status == "cancelled",
+        )
+        .first()
+        is not None
+    )
+
+
 def action_json(action):
-    return {
+    result = {
         k: getattr(action, k)
         for k in (
             "id",
@@ -95,6 +109,11 @@ def action_json(action):
             "attempt_count",
         )
     } | {"time": action.updated_at.isoformat() if action.updated_at else None}
+    if action.status == "waiting" and blocked_by_cancellation(
+        object_session(action), action
+    ):
+        result["status"] = "blocked_by_cancel"
+    return result
 
 
 def list_actions(offset=0, limit=20, search=""):

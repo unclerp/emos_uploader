@@ -31,7 +31,14 @@ from ...utils.logging_utils import (
     with_file_id,
 )
 from ...database.operations import record_task
-from ...database.task_tracking import prepare_task, get_file_task
+from ...database.task_tracking import (
+    TaskCancelled,
+    cancel_task,
+    check_cancellation,
+    get_file_task,
+    prepare_task,
+    set_task_status,
+)
 from ...database.session import init_db as init_task_db
 
 # 获取模块级别的 logger
@@ -463,6 +470,7 @@ class VideoFileHandler:
 
         # 队列去重机制
         self._queued_files = set()  # 追踪队列中的文件，防止重复添加
+        self._cancelled_queue_files = {}  # 路径 → 等待 worker 丢弃的任务 ID
         self._queue_lock = threading.Lock()  # 队列操作锁，防止竞态条件
         self._file_downloader_map = {}  # 文件到下载器的映射，用于删除下载任务
 
@@ -689,6 +697,11 @@ class VideoFileHandler:
                 file_path = (
                     queued_item[0] if isinstance(queued_item, tuple) else queued_item
                 )
+                task_id = (
+                    queued_item[2]
+                    if isinstance(queued_item, tuple) and len(queued_item) > 2
+                    else None
+                )
                 if file_path is None:  # 退出信号
                     self._upload_queue.task_done()
                     print(f"DEBUG: 工作线程 #{worker_id} 收到退出信号")
@@ -703,6 +716,11 @@ class VideoFileHandler:
                 # 出队即开始处理；排队集合只保留尚未被工作线程接收的文件。
                 with self._queue_lock:
                     self._queued_files.discard(file_path)
+                    cancelled_id = self._cancelled_queue_files.pop(file_path, None)
+                    if cancelled_id is not None and cancelled_id == task_id:
+                        self._processing_files.discard(file_path)
+                        self._upload_queue.task_done()
+                        continue
 
                 # 为当前文件的处理设置日志标识，之后产生的日志都会带上 [编号 文件名]
                 set_file_id(file_path)
@@ -722,20 +740,16 @@ class VideoFileHandler:
                         file_path,
                         worker_id,
                         tmdb_override=tmdb_override,
-                        tracking_task_id=(
-                            queued_item[2]
-                            if isinstance(queued_item, tuple) and len(queued_item) > 2
-                            else None
-                        ),
+                        tracking_task_id=task_id,
+                    )
+                except TaskCancelled:
+                    # 持久队列条目可能已取消，但尚未来得及进运行态集合。
+                    record_task(
+                        file_path, "cancelled", task_id=task_id, end_time=datetime.now()
                     )
                 except Exception as e:
                     self.logger.error(
                         f"工作线程 #{worker_id} 处理文件失败: {file_path}, 错误: {e}"
-                    )
-                    task_id = (
-                        queued_item[2]
-                        if isinstance(queued_item, tuple) and len(queued_item) > 2
-                        else None
                     )
                     record_task(
                         file_path,
@@ -918,7 +932,9 @@ class VideoFileHandler:
             ):
                 return True
             task = get_file_task(file_path, self.upload_targets)
-            if task and task["status"] in ("completed", "skipped"):
+            if task and task["status"] in (
+                "completed", "skipped", "cancelling", "cancelled"
+            ):
                 if getattr(downloader, "post_upload", None):
                     downloader.post_upload.bind(file_path, task["id"])
                 return True
@@ -964,6 +980,16 @@ class VideoFileHandler:
                 self._parent_monitor._retry_files.discard(file_path)
                 self._parent_monitor._pending_files.discard(file_path)
             return True
+
+    def request_task_cancellation(self, task_id):
+        with self._queue_lock:
+            result = cancel_task(task_id)
+            if result is None:
+                return None
+            status, file_path, was_queued = result
+            if was_queued and file_path in self._queued_files:
+                self._cancelled_queue_files[file_path] = task_id
+            return status
 
     def _process_file(self, file_path: str) -> bool:
         """
@@ -1025,12 +1051,19 @@ class VideoFileHandler:
                 self._parent_monitor._pending_files.add(file_path)
             return False
 
-        tracking_task_id = prepare_task(
-            file_path,
-            self.upload_targets,
-            status="queued",
-            telegram_config=getattr(self, "telegram_config", {}),
-        )
+        try:
+            tracking_task_id = prepare_task(
+                file_path,
+                self.upload_targets,
+                status="queued",
+                telegram_config=getattr(self, "telegram_config", {}),
+                allow_cancelled=False,
+            )
+        except TaskCancelled:
+            with self._queue_lock:
+                self._processing_files.discard(file_path)
+                self._queued_files.discard(file_path)
+            return True
         if self._use_queue:
             # 放入队列异步处理
             self._upload_queue.put((file_path, None, tracking_task_id))
@@ -1045,6 +1078,7 @@ class VideoFileHandler:
             # 同步直接处理
             with self._queue_lock:
                 self._queued_files.discard(file_path)
+                getattr(self, "_cancelled_queue_files", {}).pop(file_path, None)
             try:
                 return self._process_file_internal(
                     file_path, tracking_task_id=tracking_task_id
@@ -1056,6 +1090,11 @@ class VideoFileHandler:
     def _process_file_internal(
         self, file_path, worker_id=0, tmdb_override=None, tracking_task_id=None
     ):
+        try:
+            check_cancellation(tracking_task_id)
+        except TaskCancelled:
+            # 尚未进入识别的条目已由取消请求写入终态。
+            return False
         downloader = getattr(self, "_file_downloader_map", {}).get(file_path)
         if getattr(
             downloader, "requires_native_readiness", False
@@ -1101,6 +1140,14 @@ class VideoFileHandler:
             **kwargs,
         )
 
+    def _check_cancellation(self):
+        check_cancellation(getattr(self, "_tracked_task_id", None))
+
+    def _set_upload_stage(self, stage):
+        task_id = getattr(self, "_tracked_task_id", None)
+        if task_id and not set_task_status(task_id, stage):
+            raise TaskCancelled()
+
     def _process_file_snapshot(self, file_path, worker_id=0):
         """
         内部文件处理逻辑（包含元数据获取、API调用、上传）
@@ -1113,6 +1160,7 @@ class VideoFileHandler:
                 self._tracked_task_id,
                 tmdb_override=getattr(self, "_manual_tmdb_override", None),
                 telegram_config=getattr(self, "telegram_config", {}),
+                allow_cancelled=False,
             )
             if not getattr(self, "_manual_tmdb_override", None):
                 from ...database.task_tracking import get_attempts
@@ -1120,6 +1168,8 @@ class VideoFileHandler:
                 self._manual_tmdb_override = get_attempts(self._tracked_task_id)[
                     "tmdb_override"
                 ]
+        except TaskCancelled:
+            return False
         except (ValueError, OSError) as exc:
             self._failed_files[file_path] = str(exc)
             self._record_task(
@@ -1136,6 +1186,7 @@ class VideoFileHandler:
         console_log(f"\n🔍 [线程#{worker_id}] 开始深入处理文件: {file_path}")
 
         try:
+            self._check_cancellation()
             # 第一步：获取视频的tmdbid和media_type (使用本地 Renamer + TMDB Client)
             print(f"正在本地分析文件元数据: {os.path.basename(file_path)}")
 
@@ -1147,6 +1198,7 @@ class VideoFileHandler:
                 if override
                 else self.renamer.extract_metadata(file_path)
             )
+            self._check_cancellation()
 
             # 打印综合识别结果（类似 --comprehensive 模式）
             console_log(f"✓ [线程#{worker_id}] 本地识别完成")
@@ -1295,6 +1347,7 @@ class VideoFileHandler:
 
                 # 发送请求
                 response2 = requests.get(item_id_url, headers=headers, timeout=30)
+                self._check_cancellation()
                 response2.raise_for_status()
                 result2 = response2.json()
 
@@ -1423,6 +1476,14 @@ class VideoFileHandler:
 
             return True
 
+        except TaskCancelled as exc:
+            self._record_task(
+                file_path,
+                "cancelled",
+                error_message=str(exc) or None,
+                end_time=datetime.now(),
+            )
+            return False
         except KeyboardInterrupt:
             # 让键盘中断正常传播
             raise
@@ -1432,7 +1493,7 @@ class VideoFileHandler:
 
             # 记录失败原因
             self._failed_files[file_path] = f"API请求失败: {str(e)}"
-            self._record_task(
+            saved = self._record_task(
                 file_path,
                 "failed",
                 error_message=f"API请求失败: {str(e)}",
@@ -1441,7 +1502,7 @@ class VideoFileHandler:
             )
 
             # 如果有父监控器，可以将文件添加到重试队列
-            if self._parent_monitor and not getattr(
+            if saved and self._parent_monitor and not getattr(
                 self, "_manual_tmdb_override", None
             ):
                 self.logger.info(f"将文件添加到重试队列: {file_path}")
@@ -1477,12 +1538,9 @@ class VideoFileHandler:
             console_log(f"✗ [线程#{worker_id}] 文件已上传完成，跳过: {file_path}")
             return
 
-        # 添加到上传中集合
+        # 先与取消请求竞争任务状态，再进入上传流程。
+        self._set_upload_stage("uploading")
         self._uploading_files.add(file_path)
-        if getattr(self, "_tracked_task_id", None):
-            from ...database.task_tracking import set_task_status
-
-            set_task_status(self._tracked_task_id, "uploading")
 
         # 准备媒体信息（用于123云盘创建文件夹）
         media_info = {
@@ -1508,6 +1566,7 @@ class VideoFileHandler:
                 console_log(f"🔀 [线程#{worker_id}] 洗码跳过: {wash_result.message}")
 
         try:
+            self._check_cancellation()
             # 1. 上传到 Emos
             if "emos" in self.upload_targets:
                 print(f"\n{'='*60}")
@@ -1531,6 +1590,10 @@ class VideoFileHandler:
                             chunk_size_mb=int(self.emos_chunk_size_mb),
                             telegram_config=self.telegram_config,
                             max_workers=int(self.emos_max_workers),
+                        )
+                        uploader.cancel_check = self._check_cancellation
+                        uploader.begin_confirmation = lambda: self._set_upload_stage(
+                            "finalizing"
                         )
                         v_list_id = emos_ids.get("video_list_id") if emos_ids else None
                         v_season_id = (
@@ -1560,12 +1623,15 @@ class VideoFileHandler:
                                 console_log(f"\n🎉 [线程#{worker_id}] Emos上传成功!")
                         else:
                             console_log(f"\n❌ [线程#{worker_id}] Emos上传失败!")
+                    except TaskCancelled:
+                        raise
                     except Exception as e:
                         console_log(f"\n❌ [线程#{worker_id}] Emos上传异常: {e}")
                         upload_results["emos"] = None
 
             # 2. 上传到 123云盘
             if "p123" in self.upload_targets:
+                self._set_upload_stage("uploading")
                 print(f"\n{'='*60}")
                 console_log(f"📤 [线程#{worker_id}] 上传到 123云盘")
                 print(f"{'='*60}\n")
@@ -1623,6 +1689,7 @@ class VideoFileHandler:
                             target_filename = os.path.basename(file_path)
                             folder_structure = None
 
+                        self._check_cancellation()
                         upload_results["p123"] = uploader.upload_video(
                             upload_path,
                             media_type,
@@ -1633,11 +1700,14 @@ class VideoFileHandler:
                             folder_structure=folder_structure,
                             subtitle_scan_path=file_path,
                         )
+                        self._check_cancellation()
 
                         if upload_results["p123"]:
                             console_log(f"\n🎉 [线程#{worker_id}] 123云盘上传成功!")
                         else:
                             console_log(f"\n❌ [线程#{worker_id}] 123云盘上传失败!")
+                    except TaskCancelled:
+                        raise
                     except Exception as e:
                         console_log(f"\n❌ [线程#{worker_id}] 123云盘上传异常: {e}")
                         import traceback
@@ -1647,6 +1717,7 @@ class VideoFileHandler:
 
             # 3. 上传到天翼云盘
             if "cloud189" in self.upload_targets:
+                self._set_upload_stage("uploading")
                 print(f"\n{'='*60}")
                 console_log(f"📤 [线程#{worker_id}] 上传到天翼云盘")
                 print(f"{'='*60}\n")
@@ -1678,6 +1749,7 @@ class VideoFileHandler:
                         season = metadata.get("season")
                         episode = metadata.get("episode")
 
+                        self._check_cancellation()
                         upload_results["cloud189"] = (
                             self.cloud189_uploader.upload_video(
                                 upload_path,
@@ -1689,6 +1761,7 @@ class VideoFileHandler:
                                 rename_to=target_filename,
                             )
                         )
+                        self._check_cancellation()
 
                         if upload_results["cloud189"]:
                             console_log(f"\n🎉 [线程#{worker_id}] 天翼云盘上传成功!")
@@ -1746,6 +1819,7 @@ class VideoFileHandler:
                                     )
 
                             # 上传成功后清空回收站
+                            self._check_cancellation()
                             if self.cloud189_empty_recycle_bin:
                                 try:
                                     console_log(
@@ -1770,6 +1844,8 @@ class VideoFileHandler:
                                     )
                         else:
                             console_log(f"\n❌ [线程#{worker_id}] 天翼云盘上传失败!")
+                    except TaskCancelled:
+                        raise
                     except Exception as e:
                         console_log(f"\n❌ [线程#{worker_id}] 天翼云盘上传异常: {e}")
                         import traceback
@@ -1779,6 +1855,7 @@ class VideoFileHandler:
 
             # 4. 上传到139云盘
             if "yun139" in self.upload_targets:
+                self._set_upload_stage("uploading")
                 print(f"\n{'='*60}")
                 console_log(f"📤 [线程#{worker_id}] 上传到 139云盘")
                 print(f"{'='*60}\n")
@@ -1805,6 +1882,7 @@ class VideoFileHandler:
                             target_filename = os.path.basename(file_path)
                             folder_structure = None
 
+                        self._check_cancellation()
                         upload_results["yun139"] = self.yun139_uploader.upload_video(
                             upload_path,
                             media_type,
@@ -1815,11 +1893,14 @@ class VideoFileHandler:
                             folder_structure=folder_structure,
                             subtitle_scan_path=file_path,
                         )
+                        self._check_cancellation()
 
                         if upload_results["yun139"]:
                             console_log(f"\n🎉 [线程#{worker_id}] 139云盘上传成功!")
                         else:
                             console_log(f"\n❌ [线程#{worker_id}] 139云盘上传失败!")
+                    except TaskCancelled:
+                        raise
                     except Exception as e:
                         console_log(f"\n❌ [线程#{worker_id}] 139云盘上传异常: {e}")
                         import traceback
@@ -1827,6 +1908,8 @@ class VideoFileHandler:
                         traceback.print_exc()
                         upload_results["yun139"] = None
 
+            # 确认结果后才允许入库或触发上传后操作，与取消请求互斥。
+            self._set_upload_stage("finalizing")
             # 5. 判断是否所有目标云盘都上传成功
             required_targets = self.upload_targets  # 现在是列表格式
 
@@ -2064,6 +2147,20 @@ class VideoFileHandler:
                         "failed_targets": failed_targets,
                     },
                 )
+        except TaskCancelled:
+            from ...web.services.state import get_state_manager
+
+            get_state_manager().clear_upload_progress(str(upload_path))
+            delivered = [
+                target
+                for target, result in upload_results.items()
+                if result and not (isinstance(result, dict) and result.get("skipped"))
+            ]
+            if delivered:
+                raise TaskCancelled(
+                    f"取消前已有目标完成上传：{', '.join(delivered)}"
+                ) from None
+            raise
         except Exception as e:
             console_log(f"\n❌ [线程#{worker_id}] 视频上传错误: {e}")
             self._uploading_files.discard(file_path)
@@ -2094,6 +2191,7 @@ class VideoFileHandler:
                 },
             )
         finally:
+            self._uploading_files.discard(file_path)
             # 清理洗码产生的临时副本（成功/失败/异常都要清，否则会占满磁盘）
             if wash_result is not None:
                 self.hash_washer.cleanup(wash_result)
@@ -2167,6 +2265,7 @@ class VideoFileHandler:
             # 同步直接处理
             with self._queue_lock:
                 self._queued_files.discard(file_path)
+                getattr(self, "_cancelled_queue_files", {}).pop(file_path, None)
             try:
                 return self._process_file_internal(
                     file_path,
@@ -2262,7 +2361,7 @@ class VideoFileHandler:
                 map_key = key
                 break
 
-        if map_key:
+        if map_key and not self._qb_post_upload_managed(map_key):
             try:
                 downloader = self._file_downloader_map[map_key]
                 if hasattr(downloader, "remove_download"):
@@ -2291,6 +2390,9 @@ class VideoFileHandler:
         # 这在 --process 模式下很有用，因为那时文件可能没有被添加到映射中
         if self.downloaders:
             for downloader in self.downloaders:
+                # qB 的自动清理由整种子规则统一执行，避免遍历查找绕过取消状态。
+                if getattr(downloader, "post_upload", None) is not None:
+                    continue
                 try:
                     if hasattr(downloader, "remove_download"):
                         # 尝试多种路径格式
@@ -2345,7 +2447,7 @@ class VideoFileHandler:
                 map_key = key
                 break
 
-        if map_key:
+        if map_key and not self._qb_post_upload_managed(map_key):
             try:
                 downloader = self._file_downloader_map[map_key]
                 if hasattr(downloader, "force_remove_download"):
@@ -2368,6 +2470,8 @@ class VideoFileHandler:
         # 2. 尝试遍历所有注册的下载器
         if self.downloaders:
             for downloader in self.downloaders:
+                if getattr(downloader, "post_upload", None) is not None:
+                    continue
                 try:
                     if hasattr(downloader, "force_remove_download"):
                         paths_to_try = [

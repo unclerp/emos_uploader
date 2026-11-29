@@ -108,9 +108,14 @@ def normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError("手动规则语法无效")
     for section, values in list(result.items()):
         if section.startswith("downloader.") and isinstance(values, dict):
-            for key in ("enabled", "auto_delete"):
+            for key in ("enabled", "auto_delete", "monitor_downloads"):
                 if key in values:
                     values[key] = boolean(values[key])
+            if "monitor_resume_after" in values:
+                timestamp = str(values["monitor_resume_after"]).strip()
+                if not timestamp.isdecimal():
+                    raise ValueError(f"{section}.monitor_resume_after 必须是非负整数")
+                values["monitor_resume_after"] = int(timestamp)
     for section in ("telegram", "telegram_cloud", "telegram_seek"):
         if section not in result:
             continue

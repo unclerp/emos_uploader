@@ -90,6 +90,30 @@ def test_qb4_and_qb5_ready_states(qb, state):
     )
 
 
+def test_paused_monitor_keeps_post_upload_reconciliation_without_admitting_files(qb):
+    qb.monitor_downloads = False
+    qb.post_upload = Mock()
+
+    qb._poll_once()
+
+    qb.post_upload.reconcile.assert_called_once_with([qb.torrent])
+    qb._get_torrent_files.assert_not_called()
+    qb.callback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "completion_on,accepted",
+    [(999, False), (1000, False), (1001, True), (None, False)],
+)
+def test_resume_uses_qb_completion_time_not_addition_or_discovery(qb, completion_on, accepted):
+    qb.monitor_resume_after = 1000
+    qb.torrent.update(added_on=900, completion_on=completion_on)
+
+    qb._poll_once()
+
+    assert qb.callback.call_count == int(accepted)
+
+
 @pytest.mark.parametrize(
     "state",
     [
