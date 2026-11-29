@@ -15,6 +15,7 @@ const state = {
     taskTotal: 0,
     taskPageSize: 20,
     selectedFiles: [],
+    manualMounts: [],
     manualDirectory: { settingsKey: null, current: '', selectedFile: '', browseRequestId: 0 },
     organizeProvider: 'p123',
     organizePollTimer: null,
@@ -85,6 +86,7 @@ function cacheElements() {
     el.autoScrollCheck = document.getElementById('autoScrollCheck');
     el.liveLogCheck = document.getElementById('liveLogCheck');
     el.manualFilePath = document.getElementById('manualFilePath');
+    el.manualRootSelect = document.getElementById('manualRootSelect');
     el.manualDirectorySelect = document.getElementById('manualDirectorySelect');
     el.manualCurrentDirectory = document.getElementById('manualCurrentDirectory');
     el.browseFileBtn = document.getElementById('browseFileBtn');
@@ -186,6 +188,7 @@ function bindEvents() {
     el.logFileSelect.addEventListener('change', loadLogContent);
     el.liveLogCheck.addEventListener('change', toggleLiveLog);
     el.browseFileBtn.addEventListener('click', browseFile);
+    el.manualRootSelect.addEventListener('change', () => selectManualRoot(el.manualRootSelect.value));
     el.manualDirectorySelect.addEventListener('change', () => useManualDirectory(el.manualDirectorySelect.value));
     el.addToFileListBtn.addEventListener('click', addToFileList);
     el.previewFileBtn.addEventListener('click', previewFile);
@@ -692,6 +695,12 @@ async function loadConfig() {
     try {
         state.config = await loadConfigFromApi();
         state.config.release_group_mapping ||= {};
+        try {
+            const {paths} = await loadManualMountsFromApi();
+            state.manualMounts = paths || [];
+        } catch (error) {
+            console.warn('读取 Docker 数据挂载失败:', error.message);
+        }
         refreshManualDirectories();
         refreshConfigApplicationStatus();
         setupConfigNav();
@@ -726,7 +735,7 @@ function updateConfigBadges() {
             item.appendChild(badge);
         }
         badge.textContent = section === '__llm_providers' ? _dbLlmProviders.length :
-            section === 'manual_processing' ? 1 + (state.config?.manual_processing?.directories?.length || 0) :
+            section === 'manual_processing' ? manualRootChoices().length :
             section === 'release_group_mapping' ? 1 : configEntries(section).length;
     });
 }
@@ -859,43 +868,88 @@ function getSectionLabel(section) {
     return labels[section] || section;
 }
 
-function manualShortcutRow(entry = {}) {
+function manualShortcutRow(group, entry = {}) {
     return `<tr>
         <td><input type="text" class="form-input" data-manual-name aria-label="显示名称" value="${escapeHtml(entry.name || '')}"></td>
         <td><input type="text" class="form-input" data-manual-path aria-label="相对路径" value="${escapeHtml(entry.path || '')}"></td>
-        <td><input type="radio" name="manualDirectoryDefault" aria-label="设为默认目录"${entry.default ? ' checked' : ''}></td>
+        <td><input type="radio" name="manualDirectoryDefault-${group}" aria-label="设为默认快捷目录"${entry.default ? ' checked' : ''}></td>
         <td><button type="button" class="btn btn-danger btn-sm" data-remove-directory>移除</button></td>
     </tr>`;
 }
 
-function renderManualDirectoryConfig() {
-    const settings = state.config?.manual_processing || {};
-    const rootId = 'cfg-manual_processing-root_dir';
-    el.configEditor.innerHTML = `<div class="config-section-title">手动处理</div>
+function renderManualRootCard(root, group) {
+    const rootId = 'cfg-manual-root-' + group;
+    return `<div data-manual-root="${group}">
         <div class="config-field">
             <div class="config-field-label">
                 <label for="${rootId}">数据根目录</label>
-                ${renderFieldHelp(rootId, '数据根目录', '填写 Uploader 容器能读取的绝对路径，例如 /input。快捷目录留空时直接从这里浏览。')}
             </div>
-            <input type="text" id="${rootId}" value="${escapeHtml(settings.root_dir || '/input')}" autocomplete="off" spellcheck="false">
+            <input type="text" id="${rootId}" data-manual-root-path value="${escapeHtml(root.path || '')}" autocomplete="off" spellcheck="false">
         </div>
         <div class="config-table-wrap">
             <table class="config-table">
                 <thead><tr>
                     <th>显示名称</th>
-                    <th>相对路径 ${renderFieldHelp('manual-shortcut-path', '相对路径', '相对于数据根目录填写，例如 剧集/日剧。填写 . 可把根目录也加入列表。')}</th>
+                    <th>相对路径 ${renderFieldHelp('manual-shortcut-path-' + group, '相对路径', '相对于本组数据根目录填写，例如 剧集/日剧。填写 . 可把根目录也加入列表。')}</th>
                     <th>默认</th><th>操作</th>
                 </tr></thead>
-                <tbody id="manualShortcutRows">${(settings.directories || []).map(manualShortcutRow).join('')}</tbody>
+                <tbody>${(root.directories || []).map(entry => manualShortcutRow(group, entry)).join('')}</tbody>
             </table>
-            <div class="add-row-bar"><button type="button" class="btn btn-secondary btn-sm" id="addManualShortcut">添加目录</button></div>
-        </div>`;
-    const rows = document.getElementById('manualShortcutRows');
-    document.getElementById('addManualShortcut').onclick = () => {
-        rows.insertAdjacentHTML('beforeend', manualShortcutRow({default: !rows.children.length}));
-        rows.lastElementChild.querySelector('[data-manual-name]').focus();
+            <div class="add-row-bar">
+                <button type="button" class="btn btn-secondary btn-sm" data-add-directory>添加快捷目录</button>
+                <label><input type="radio" name="manualRootDefault" data-manual-root-default${root.default ? ' checked' : ''}> 默认根目录</label>
+                <button type="button" class="btn btn-danger btn-sm" data-remove-root>移除根目录</button>
+            </div>
+        </div>
+    </div>`;
+}
+
+function renderManualDirectoryConfig() {
+    const roots = state.config?.manual_processing?.roots || [];
+    const mounts = state.manualMounts;
+    el.configEditor.innerHTML = `<div class="config-section-title">手动处理</div>
+        <div class="config-field">
+            <div class="config-field-label">
+                <span>Docker 数据挂载</span>
+                ${renderFieldHelp('manual-mounts', 'Docker 数据挂载', '挂载目录会自动出现在手动处理页。点击某个路径可以给它配置快捷目录。手动添加时填写容器内绝对路径。')}
+            </div>
+            <div class="add-row-bar" id="manualMountedRoots">${mounts.map(path =>
+                `<button type="button" class="btn btn-secondary btn-sm" data-configure-mount="${escapeHtml(path)}">${escapeHtml(path)}</button>`
+            ).join('') || '未检测到数据挂载'}</div>
+        </div>
+        <div id="manualRootCards">${roots.map(renderManualRootCard).join('')}</div>
+        <div class="add-row-bar"><button type="button" class="btn btn-secondary btn-sm" id="addManualRoot">添加根目录</button></div>`;
+    const cards = document.getElementById('manualRootCards');
+    let nextGroup = roots.length;
+    const addRoot = (path = '') => {
+        const existing = Array.from(cards.querySelectorAll('[data-manual-root-path]'))
+            .find(input => path && input.value.trim() === path);
+        if (existing) { existing.focus(); return; }
+        cards.insertAdjacentHTML('beforeend', renderManualRootCard({path, default: !cards.children.length}, nextGroup++));
+        cards.lastElementChild.querySelector('[data-manual-root-path]').focus();
     };
-    rows.onclick = event => {
+    document.getElementById('addManualRoot').onclick = () => addRoot();
+    document.getElementById('manualMountedRoots').onclick = event => {
+        const mount = event.target.closest('[data-configure-mount]');
+        if (mount) addRoot(mount.dataset.configureMount);
+    };
+    cards.onclick = event => {
+        const card = event.target.closest('[data-manual-root]');
+        if (!card) return;
+        if (event.target.closest('[data-remove-root]')) {
+            card.remove();
+            if (!cards.querySelector('[data-manual-root-default]:checked')) {
+                const first = cards.querySelector('[data-manual-root-default]');
+                if (first) first.checked = true;
+            }
+            return;
+        }
+        const rows = card.querySelector('tbody');
+        if (event.target.closest('[data-add-directory]')) {
+            rows.insertAdjacentHTML('beforeend', manualShortcutRow(card.dataset.manualRoot, {default: !rows.children.length}));
+            rows.lastElementChild.querySelector('[data-manual-name]').focus();
+            return;
+        }
         const remove = event.target.closest('[data-remove-directory]');
         if (!remove) return;
         remove.closest('tr').remove();
@@ -906,13 +960,16 @@ function renderManualDirectoryConfig() {
 }
 
 function readManualDirectoryConfig() {
-    const root_dir = document.getElementById('cfg-manual_processing-root_dir').value.trim();
-    const directories = Array.from(document.querySelectorAll('#manualShortcutRows tr'), row => ({
-        name: row.querySelector('[data-manual-name]').value.trim(),
-        path: row.querySelector('[data-manual-path]').value.trim(),
-        default: row.querySelector('input[type="radio"]').checked,
+    const roots = Array.from(document.querySelectorAll('#manualRootCards [data-manual-root]'), card => ({
+        path: card.querySelector('[data-manual-root-path]').value.trim(),
+        default: card.querySelector('[data-manual-root-default]').checked,
+        directories: Array.from(card.querySelectorAll('tbody tr'), row => ({
+            name: row.querySelector('[data-manual-name]').value.trim(),
+            path: row.querySelector('[data-manual-path]').value.trim(),
+            default: row.querySelector('input[type="radio"]').checked,
+        })),
     }));
-    return {root_dir, directories};
+    return {roots};
 }
 
 function renderConfigField(section, key, value) {
@@ -1171,7 +1228,7 @@ async function reloadConfig() {
 async function saveConfig() {
     if (_configCurrentSection === 'manual_processing') {
         try {
-            const result = await saveConfigToApi('manual_processing', readManualDirectoryConfig());
+            const result = await saveConfigToApi('manual_processing', readManualDirectoryConfig(), true);
             await loadConfig();
             showConfigApplication(result);
         } catch (error) { showToast(`保存失败：${error.message}`, 'error'); }
@@ -1311,16 +1368,37 @@ function stopLiveLog() {
 
 // ===== 手动处理 =====
 
+function manualRootChoices() {
+    const configured = state.config?.manual_processing?.roots || [];
+    const paths = new Set(configured.map(root => root.path));
+    const roots = [...configured, ...state.manualMounts.filter(path => !paths.has(path)).map(path => ({path, directories: []}))];
+    return roots.length ? roots : [{path: '/input', directories: []}];
+}
+
 function refreshManualDirectories() {
-    if (!el.manualDirectorySelect) return;
-    const {root_dir: root = '/input', directories = []} = state.config?.manual_processing || {};
-    const settingsKey = JSON.stringify([root, directories]);
+    if (!el.manualRootSelect) return;
+    const roots = manualRootChoices();
+    const settingsKey = JSON.stringify(roots);
     if (state.manualDirectory.settingsKey === settingsKey) return;
     state.manualDirectory.settingsKey = settingsKey;
-    const prefix = root.endsWith('/') ? root : root + '/';
-    const choices = directories.length ? directories.map(item => ({
-        ...item, path: item.path === '.' ? root : prefix + item.path,
-    })) : [{name: '根目录', path: root, default: true}];
+    const initial = roots.find(root => root.default) || roots[0];
+    el.manualRootSelect.innerHTML = roots.map(root =>
+        `<option value="${escapeHtml(root.path)}">${escapeHtml(root.path)}</option>`
+    ).join('');
+    el.manualRootSelect.value = initial.path;
+    selectManualRoot(initial.path);
+}
+
+function selectManualRoot(path) {
+    const root = manualRootChoices().find(item => item.path === path);
+    if (!root) return;
+    const prefix = path.endsWith('/') ? path : path + '/';
+    const choices = root.directories.map(item => ({
+        ...item, path: item.path === '.' ? path : prefix + item.path,
+    }));
+    if (!choices.some(item => item.path === path)) {
+        choices.unshift({name: '根目录', path});
+    }
     const initial = choices.find(item => item.default) || choices[0];
     el.manualDirectorySelect.innerHTML = choices.map(item =>
         `<option value="${escapeHtml(item.path)}">${escapeHtml(item.name)}</option>`

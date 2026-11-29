@@ -1,5 +1,6 @@
 """INI 为业务配置来源，历史数据库配置不可编辑也不覆盖 INI。"""
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,6 +17,7 @@ from video_organizer.database.models import (
     Base, AuthUser, ManualRule, ReleaseGroupMapping, LlmProvider, RuntimeConfig,
 )
 from video_organizer.web.routers import config as config_routes
+from video_organizer.web.routers.manual import mounted_data_directories
 
 
 @pytest.fixture
@@ -31,10 +33,7 @@ def test_manual_directory_shortcuts_survive_ini_round_trip(tmp_path):
     config = deepcopy(DEFAULT_CONFIG)
     config.pop("manual_processing")
     update_config(config, str(path))
-    assert load_config(str(path))["manual_processing"] == {
-        "root_dir": "/input",
-        "directories": [],
-    }
+    assert load_config(str(path))["manual_processing"] == {"roots": []}
 
     config["manual_processing"] = {
         "root_dir": str(tmp_path / "media100%"),
@@ -43,12 +42,39 @@ def test_manual_directory_shortcuts_survive_ini_round_trip(tmp_path):
             {"name": "日剧", "path": "剧集/日剧", "default": True},
         ],
     }
+    update_config(config, str(path))
+    migrated = load_config(str(path))["manual_processing"]
+    assert migrated["roots"][0]["path"] == str(tmp_path / "media100%")
+    assert migrated["roots"][0]["default"] is True
+    assert migrated["roots"][0]["directories"][1]["default"] is True
+    config["manual_processing"] = migrated
+    config["manual_processing"]["roots"].append({
+        "path": str(tmp_path / "archive"),
+        "directories": [{"name": "归档日剧", "path": "剧集/日剧"}],
+    })
     config = normalize_config(config)
     update_config(config, str(path))
     assert load_config(str(path))["manual_processing"] == config["manual_processing"]
-    config["manual_processing"]["directories"][0]["path"] = "../别的目录"
+    config["manual_processing"]["roots"][0]["directories"][0]["path"] = "../别的目录"
     with pytest.raises(ValueError, match="根目录下的相对路径"):
         normalize_config(config)
+
+
+def test_manual_mounts_only_return_directory_mount_targets(monkeypatch):
+    monkeypatch.setattr(Path, "is_dir", lambda path: path.suffix != ".ini")
+    mountinfo = "\n".join([
+        "19 1 0:1 / / rw - overlay overlay rw",
+        "20 19 0:6 / /dev rw - tmpfs tmpfs rw",
+        "21 19 8:1 /host/ready /input ro - ext4 /dev/sda1 rw",
+        r"22 19 8:1 /host/library /archive\040media rw shared:1 - ext4 /dev/sda1 rw",
+        "23 19 8:1 /host/state /app/data rw - ext4 /dev/sda1 rw",
+        "24 19 8:1 /host/logs /app/logs rw - ext4 /dev/sda1 rw",
+        "25 19 8:1 /host/database /app/src/video_organizer/data rw - ext4 /dev/sda1 rw",
+        "26 19 8:1 /host/settings /settings.ini rw - ext4 /dev/sda1 rw",
+        "27 19 8:1 /host/extra /app/media rw - ext4 /dev/sda1 rw",
+        "28 19 8:1 /host/ready /input ro - ext4 /dev/sda1 rw",
+    ])
+    assert mounted_data_directories(mountinfo) == ["/input", "/app/media", "/archive media"]
 
 
 @pytest.mark.parametrize("method,path,body", [

@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -576,6 +577,47 @@ async def validate_scrape(request: ValidateRequest):
         except Exception as e:
             logger.error(f"验证刮削失败: {e}")
             raise HTTPException(status_code=500, detail=f"验证刮削失败: {e}")
+
+
+def mounted_data_directories(mountinfo: str) -> List[str]:
+    """从容器的挂载表提取媒体目录，只返回容器端路径。"""
+    internal = tuple(Path(path) for path in (
+        "/dev", "/proc", "/sys", "/etc", "/run",
+        "/app/config.ini", "/app/data", "/app/logs", "/app/src", "/app/strm",
+    ))
+    directories = set()
+    for line in mountinfo.splitlines():
+        mounts, separator, filesystem = line.partition(" - ")
+        fields = mounts.split()
+        if not separator or len(fields) < 5 or not filesystem:
+            continue
+        if filesystem.split()[0] in ("tmpfs", "ramfs", "proc", "sysfs", "cgroup", "cgroup2"):
+            continue
+        decoded = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4])
+        path = Path(decoded)
+        if path in (Path("/"), Path("/app")) or not path.is_absolute():
+            continue
+        if any(path == reserved or reserved in path.parents for reserved in internal):
+            continue
+        try:
+            if path.is_dir():
+                directories.add(path.as_posix())
+        except OSError:
+            continue
+    return sorted(directories, key=lambda path: (path != "/input", path))
+
+
+@router.get("/mounts")
+def get_manual_mounts():
+    """检测 Docker 数据挂载。非容器部署使用手动配置的根目录。"""
+    try:
+        if Path("/.dockerenv").is_file():
+            return {"paths": mounted_data_directories(
+                Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+            )}
+    except OSError:
+        logger.debug("无法读取手动处理目录挂载表", exc_info=True)
+    return {"paths": []}
 
 
 @router.get("/browse")

@@ -263,6 +263,7 @@ test('手动规则切换编辑模式后，填法说明仍关联当前字段', ()
 test('手动处理按配置列出目录，以当前目录浏览和扫描并保留已选文件', async () => {
     const p = page([]);
     const result = await p.run(`
+        el.manualRootSelect = {};
         el.manualDirectorySelect = {};
         el.manualFilePath = {value: ''};
         el.manualCurrentDirectory = {};
@@ -271,10 +272,14 @@ test('手动处理按配置列出目录，以当前目录浏览和扫描并保�
         renderFileList = () => {};
         showBrowseModal = () => {};
         hideModal = () => {};
-        state.config = { manual_processing: { root_dir: '/input', directories: [
-            {name: '电影', path: '电影'},
-            {name: '日剧', path: '剧集/日剧', default: true},
+        state.config = { manual_processing: { roots: [
+            {path: '/input', default: true, directories: [
+                {name: '电影', path: '电影'},
+                {name: '日剧', path: '剧集/日剧', default: true},
+            ]},
+            {path: '/other', directories: [{name: '综艺', path: '综艺', default: true}]},
         ] } };
+        state.manualMounts = ['/input', '/archive'];
         state.selectedFiles = [{path: '/input/原有.mkv', checked: true}];
         const actions = [];
         browsePathFromApi = async path => { actions.push(['browse', path]); return {path}; };
@@ -284,26 +289,33 @@ test('手动处理按配置列出目录，以当前目录浏览和扫描并保�
         };
         (async () => {
             refreshManualDirectories();
+            const roots = el.manualRootSelect.innerHTML;
             const options = el.manualDirectorySelect.innerHTML;
             await browseFile();
             await browsePath('/input/剧集/日剧/子目录');
             selectFile('/input/剧集/日剧/子目录/单集.mkv');
             await scanDirToFileList();
-            useManualDirectory('/input/电影');
+            selectManualRoot('/other');
             await browseFile();
-            state.config.manual_processing.directories = [];
+            selectManualRoot('/archive');
+            await browseFile();
+            state.config.manual_processing.roots = [];
+            state.manualMounts = [];
             refreshManualDirectories();
-            return JSON.stringify({actions, options, current: el.manualCurrentDirectory.textContent,
+            return JSON.stringify({actions, roots, options, current: el.manualCurrentDirectory.textContent,
                 paths: state.selectedFiles.map(item => item.path)});
         })();
     `);
     const data = JSON.parse(result);
+    assert.equal((data.roots.match(/value="\/input"/g) || []).length, 1);
+    assert.match(data.roots, /value="\/archive"/);
     assert.match(data.options, /电影.*日剧/);
     assert.deepEqual(data.actions, [
         ['browse', '/input/剧集/日剧'],
         ['browse', '/input/剧集/日剧/子目录'],
         ['scan', '/input/剧集/日剧/子目录', true],
-        ['browse', '/input/电影'],
+        ['browse', '/other/综艺'],
+        ['browse', '/archive'],
     ]);
     assert.deepEqual(data.paths, ['/input/原有.mkv', '/input/剧集/日剧/子目录/新增.mkv']);
     assert.equal(data.current, '/input');

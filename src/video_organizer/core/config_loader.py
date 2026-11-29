@@ -31,8 +31,7 @@ DEFAULT_CONFIG = {
         "directory_polling_interval": 5,
     },
     "manual_processing": {
-        "root_dir": "/input",
-        "directories": [],
+        "roots": [],
     },
     "emos": {
         "auth_token": "",
@@ -331,14 +330,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return config_dict
 
 
-def normalize_manual_directories(settings):
-    """校验手动处理的根目录和有序快捷目录。"""
-    if not isinstance(settings, dict):
-        raise ValueError("手动处理配置必须是对象")
-    root = Path(str(settings.get("root_dir") or "").strip() or "/input")
-    if "\0" in str(root) or (not root.is_absolute() and root.as_posix() != "/input"):
-        raise ValueError("手动处理的数据根目录必须是绝对路径")
-    directories = settings.get("directories", [])
+def _normalize_manual_shortcuts(directories):
     if isinstance(directories, str):
         try:
             directories = json.loads(directories)
@@ -369,7 +361,52 @@ def normalize_manual_directories(settings):
         raise ValueError("只能设置一个默认快捷目录")
     if entries and default_count == 0:
         entries[0]["default"] = True
-    return {"root_dir": root.as_posix(), "directories": entries}
+    return entries
+
+
+def normalize_manual_directories(settings):
+    """保留有序的根目录及其快捷目录，兼容旧的单根目录配置。"""
+    if not isinstance(settings, dict):
+        raise ValueError("手动处理配置必须是对象")
+    roots = settings.get("roots", [])
+    if isinstance(roots, str):
+        try:
+            roots = json.loads(roots)
+        except ValueError:
+            raise ValueError("手动处理的数据根目录必须是 JSON 列表") from None
+    if not isinstance(roots, list):
+        raise ValueError("手动处理的数据根目录必须是列表")
+    if not roots and ("root_dir" in settings or "directories" in settings):
+        roots = [{
+            "path": settings.get("root_dir") or "/input",
+            "directories": settings.get("directories", []),
+            "default": True,
+        }]
+    entries = []
+    seen = set()
+    for item in roots:
+        if not isinstance(item, dict):
+            raise ValueError("每个数据根目录都需要绝对路径")
+        root = Path(str(item.get("path") or "").strip())
+        if "\0" in str(root) or (not root.is_absolute() and root.as_posix() != "/input"):
+            raise ValueError("手动处理的数据根目录必须是绝对路径")
+        if root in seen:
+            raise ValueError(f"数据根目录重复：{root}")
+        seen.add(root)
+        is_default = item.get("default", False)
+        if not isinstance(is_default, bool):
+            raise ValueError("数据根目录的默认状态必须是布尔值")
+        entries.append({
+            "path": root.as_posix(),
+            "directories": _normalize_manual_shortcuts(item.get("directories", [])),
+            "default": is_default,
+        })
+    default_count = sum(item["default"] for item in entries)
+    if default_count > 1:
+        raise ValueError("只能设置一个默认数据根目录")
+    if entries and default_count == 0:
+        entries[0]["default"] = True
+    return {"roots": entries}
 
 
 def save_default_config(config_path: str) -> None:
@@ -389,7 +426,7 @@ def save_default_config(config_path: str) -> None:
 
         config[section] = {}
         for key, value in options.items():
-            if section == "manual_processing" and key == "directories":
+            if section == "manual_processing" and key == "roots":
                 config[section][key] = json.dumps(value, ensure_ascii=False)
             elif isinstance(value, list):
                 config[section][key] = ",".join(value)
@@ -433,7 +470,7 @@ def _config_to_dict(config: configparser.ConfigParser) -> Dict[str, Any]:
                         if section == "manual_rules" and key == "rules":
                             # 不在这里处理，稍后统一处理
                             pass
-                        elif section == "manual_processing" and key == "directories":
+                        elif section == "manual_processing" and key == "roots":
                             config_dict[section][key] = value
                         else:
                             config_dict[section][key] = [
@@ -632,7 +669,7 @@ def update_config(
                 ):
                     continue
                 if section == "manual_processing":
-                    text = json.dumps(value, ensure_ascii=False) if key == "directories" else str(value)
+                    text = json.dumps(value, ensure_ascii=False) if key in ("roots", "directories") else str(value)
                     config[section][key] = text.replace("%", "%%")
                 elif isinstance(value, list):
                     try:

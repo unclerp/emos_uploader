@@ -153,6 +153,10 @@ async function browsePathFromApi(path) {
     return await apiRequest(`/manual/browse?path=${encodeURIComponent(path || '')}`);
 }
 
+async function loadManualMountsFromApi() {
+    return await apiRequest('/manual/mounts');
+}
+
 async function processFileViaApi(filePath, force, selection = {}) {
     return await apiRequest('/manual/process', {
         method: 'POST',
