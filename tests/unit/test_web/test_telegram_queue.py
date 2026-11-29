@@ -159,10 +159,14 @@ def test_new_members_join_and_retry_updates_same_member(env):
         assert db.query(TelegramQueueItem).count() == 2
 
 
-def test_throttle_idle_grace_final_summary_and_next_round(env):
+def test_round_edits_original_message_then_keeps_it_when_next_round_starts(env):
     now = datetime.now()
     task = create(env, "first.mkv")
     tick(env, now)
+    assert send(env)
+    first_id = overview()["message_id"]
+    assert env.post.call_args.args[0].endswith("/sendMessage")
+    assert env.post.call_args.kwargs["json"]["disable_notification"] is True
     rev = overview()["revision"]
     set_task_status(task, "processing")
     tick(env, now + timedelta(seconds=2))
@@ -171,18 +175,19 @@ def test_throttle_idle_grace_final_summary_and_next_round(env):
     assert "正在处理：1" in overview()["text"]
     finish(env, task, now + timedelta(seconds=6))
     assert overview()["terminal"] and "本轮全部完成" in overview()["text"]
-    assert not any(r["scope"].startswith("queue-final:") for r in deliveries())
     assert send(env)
-    assert env.post.call_args.kwargs["json"]["disable_notification"] is True
+    assert env.post.call_args.args[0].endswith("/editMessageText")
+    assert env.post.call_args.kwargs["json"]["message_id"] == first_id
     tick(env, now + timedelta(seconds=13))
-    finals = [r for r in deliveries() if r["scope"].startswith("queue-final:")]
-    assert len(finals) == 1
-    tick(env, now + timedelta(seconds=14))
-    assert len([r for r in deliveries() if r["scope"].startswith("queue-final:")]) == 1
+    assert not send(env)
+    assert [r["scope"] for r in deliveries()] == ["queue-overview:1"]
     old_text = overview()["text"]
     create(env, "next.mkv")
     tick(env, now + timedelta(seconds=15))
     assert len(runs()) == 2 and "已处理 0 / 1" in overview()["text"]
+    assert send(env)
+    assert env.post.call_args.args[0].endswith("/sendMessage")
+    assert overview()["message_id"] != first_id
     assert [r for r in deliveries() if r["scope"] == "queue-overview:1"][0][
         "text"
     ] == old_text
@@ -263,9 +268,11 @@ def test_final_summary_lists_only_successful_media_from_its_round(env, monkeypat
 
     now = datetime.now()
     tick(env, now)
-    tick(env, now + timedelta(seconds=6))
     assert "本轮已上传片单" not in overview()["text"]
     assert send(env)
+    message_id = overview()["message_id"]
+    tick(env, now + timedelta(seconds=6))
+    assert overview()["pending"]
 
     # 等待结束通知投递时重启，并在下一轮复用同一个任务 ID。
     d = tg.TelegramDispatcher(auto_start=False)
@@ -286,7 +293,10 @@ def test_final_summary_lists_only_successful_media_from_its_round(env, monkeypat
     )
     tick(env, now + timedelta(seconds=8))
 
-    final = [row for row in deliveries() if row["scope"] == "queue-final:1"][0]
+    assert send(env)
+    assert env.post.call_args.args[0].endswith("/editMessageText")
+    assert env.post.call_args.kwargs["json"]["message_id"] == message_id
+    final = next(row for row in deliveries() if row["scope"] == "queue-overview:1")
     assert final["text"].split("🎬 本轮已上传片单\n")[1].splitlines() == [
         "第一部剧: S00E01, S01E01-S01E07, S02E01, S02E04-S02E07, S02E09",
         "  多版本：S01E02-S01E03 ×2，S01E05 ×2，S01E06-S01E07 ×3，"
@@ -305,12 +315,15 @@ def test_long_final_media_list_sends_continuation_silently(env, monkeypatch):
     )
     now = datetime.now()
     task = create(env, "file.mkv")
-    finish(env, task, now)
+    tick(env, now)
     assert send(env)
-    tick(env, now + timedelta(seconds=7))
+    message_id = overview()["message_id"]
+    finish(env, task, now + timedelta(seconds=1))
     assert send(env)
     first = env.post.call_args.kwargs["json"]
-    assert "disable_notification" not in first
+    assert env.post.call_args.args[0].endswith("/editMessageText")
+    assert first["message_id"] == message_id
+    assert "上传成功：1" in first["text"]
     pages = [first["text"]]
     while send(env):
         payload = env.post.call_args.kwargs["json"]
@@ -365,7 +378,7 @@ def test_upload_worker_uses_matched_title_for_final_media_list(env, monkeypatch)
     tick(env, now + timedelta(seconds=6))
     assert send(env)
     tick(env, now + timedelta(seconds=7))
-    final = next(row["text"] for row in deliveries() if row["scope"] == "queue-final:1")
+    final = overview()["text"]
     assert final.endswith("\nTMDB 匹配剧名: S00E01")
     assert "Local Release" not in final
 
@@ -415,7 +428,10 @@ def test_pending_seed_action_blocks_finish_but_remains_separate_notification(env
     tick(env, now + timedelta(seconds=11))
     tick(env, now + timedelta(seconds=17))
     assert runs()[0]["finished_at"]
-    assert "已完成 1" in overview()["text"]
+    assert (
+        "📦 上传后操作：等待／执行中 0 个种子\n"
+        "已完成 1 · 失败 0 · 被上传失败阻塞 0"
+    ) in overview()["text"]
     separate = [r for r in deliveries() if r["scope"] == f"post-upload:{action_id}"]
     assert len(separate) == 1 and "上传后移动成功" in separate[0]["text"]
 
@@ -470,85 +486,51 @@ def test_restart_preserves_run_message_and_marks_interrupted_task_failed(
     assert task
 
 
-def control(env):
-    env.d.next_request = 0
-    with session.get_session_local()() as db:
-        db.query(TelegramQueueRun).update({TelegramQueueRun.pin_retry_at: None})
-        db.commit()
-    return env.q.control_once()
-
-
-def test_pin_new_then_unpin_only_previous_owned_overview(env):
+def test_legacy_auto_pin_setting_cannot_trigger_pin_or_unpin(env, monkeypatch):
     now = datetime.now()
-    task = create(env, "first.mkv")
-    tick(env, now)
-    send(env)
-    assert control(env)
-    first_id = overview()["message_id"]
-    assert env.post.call_args.args[0].endswith("/pinChatMessage")
-    assert env.post.call_args.kwargs["json"] == {
-        "chat_id": CFG["chat_id"],
-        "message_id": first_id,
-        "disable_notification": True,
-    }
-    finish(env, task, now + timedelta(seconds=1))
-    send(env)
-    create(env, "second.mkv")
-    tick(env, now + timedelta(seconds=8))
-    send(env)
-    second_id = overview()["message_id"]
-    assert second_id != first_id
-    assert control(env)
-    assert env.post.call_args.args[0].endswith("/pinChatMessage")
-    assert env.post.call_args.kwargs["json"]["message_id"] == second_id
-    assert control(env)
-    assert env.post.call_args.args[0].endswith("/unpinChatMessage")
-    assert env.post.call_args.kwargs["json"]["message_id"] == first_id
-    assert runs()[0]["unpin_done"]
-    assert all(
-        not c.args[0].endswith("/unpinAllChatMessages") for c in env.post.call_args_list
-    )
-
-
-def test_pin_permission_error_does_not_fail_task_and_reload_unblocks(env):
-    task = create(env, "file.mkv", "completed")
-    tick(env, datetime.now())
-    send(env)
-    response = Mock(status_code=403)
-    response.json.return_value = {"ok": False}
-    env.post.side_effect = None
-    env.post.return_value = response
-    assert control(env)
-    assert runs()[0]["pin_blocked"]
-    env.post.reset_mock()
-    assert not control(env)
-    env.post.assert_not_called()
+    cfg = {**CFG, "auto_pin_queue": True}
+    task = create(env, "old.mkv", config=cfg)
+    finish(env, task, now)
+    assert send(env)
+    old_id = overview()["message_id"]
     with session.get_session_local()() as db:
-        assert db.get(UploadTask, task).status == "completed"
-    env.d.configure(CFG)
-    assert not runs()[0]["pin_blocked"]
-
-
-def test_pin_rate_limit_persists_across_restart_and_redacts_logs(
-    env, monkeypatch, caplog
-):
-    create(env, "file.mkv")
-    tick(env, datetime.now())
-    send(env)
-    response = Mock(status_code=429)
-    response.json.return_value = {"ok": False, "parameters": {"retry_after": 120}}
-    env.post.side_effect = None
-    env.post.return_value = response
-    assert control(env)
-    assert runs()[0]["pin_retry_at"] > datetime.now() + timedelta(seconds=110)
-    d = tg.TelegramDispatcher(auto_start=False)
-    monkeypatch.setattr(tg, "get_dispatcher", lambda: d)
-    d.configure(CFG)
+        db.get(TelegramQueueRun, 1).pinned_message_id = old_id
+        db.commit()
+    create(env, "new.mkv", config=cfg)
+    tick(env, now + timedelta(seconds=7))
+    assert send(env)
     env.post.reset_mock()
-    assert not d.overview.control_once()
-    env.post.assert_not_called()
-    assert CFG["bot_token"] not in caplog.text
 
+    # 跑一次实际后台循环，并跳过线程等待。
+    env.d.next_request = 0
+    monkeypatch.setattr(env.d.wake, "wait", lambda _: env.d.stop_event.set())
+    env.d._run()
+    env.post.assert_not_called()
+    assert runs()[0]["pinned_message_id"] == old_id
+
+
+def test_upgrade_finishes_legacy_round_in_original_message(env):
+    now = datetime.now()
+    task = create(env, "legacy.mkv")
+    tick(env, now)
+    assert send(env)
+    old_id = overview()["message_id"]
+    set_task_status(task, "completed")
+    saved_text = "✅ 本轮全部完成\n已处理 1 / 1\n✅ 上传成功：1"
+    with session.get_session_local()() as db:
+        run = db.get(TelegramQueueRun, 1)
+        run.finished_at = run.last_published_at = now
+        run.last_text = saved_text
+        db.commit()
+
+    # 升级前已经结束但还未生成总结，沿用旧统计、旧时间和旧消息。
+    tick(env, now + timedelta(seconds=10))
+    assert send(env)
+    assert env.post.call_args.args[0].endswith("/editMessageText")
+    payload = env.post.call_args.kwargs["json"]
+    assert payload["message_id"] == old_id
+    assert payload["text"] == f"{saved_text}\n更新于 {now:%H:%M:%S}"
+    assert len(deliveries()) == 1
 
 def test_queue_can_be_disabled_independently_and_pending_queue_stops_after_restart(
     env, monkeypatch
@@ -563,16 +545,6 @@ def test_queue_can_be_disabled_independently_and_pending_queue_stops_after_resta
     tg.bind_task(config, str(env.root / "file.mkv"), task)
     assert any(r["scope"] == f"task:{task}" and r["pending"] for r in deliveries())
     assert d.overview.configs == {}
-
-
-def test_auto_pin_switch_leaves_overview_available(env):
-    create(env, "file.mkv", config={**CFG, "auto_pin_queue": False})
-    tick(env, datetime.now())
-    send(env)
-    env.post.reset_mock()
-    assert not control(env)
-    assert overview()["message_id"]
-    env.post.assert_not_called()
 
 
 def test_concurrent_enqueue_tracks_each_task_once_without_network(env):

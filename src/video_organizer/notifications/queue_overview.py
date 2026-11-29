@@ -1,12 +1,9 @@
-"""持久的本轮队列总览；置顶仅操作本应用自己的总览消息。"""
+"""持久的 Telegram 队列总览，每轮在原消息中追加完成片单。"""
 
-import logging
 import time
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-
-import requests
 
 from ..database.models import (
     DownloadFileBinding,
@@ -20,7 +17,6 @@ from ..database.session import get_session_local
 from .queue_media import completed_media_lines, summary_pages
 from .telegram import digest, enabled
 
-logger = logging.getLogger(__name__)
 TERMINAL = {"completed", "skipped", "failed"}
 
 
@@ -31,10 +27,6 @@ def destination(config):
             for k in ("bot_token", "chat_id", "thread_id")
         )
     )
-
-
-def flag(config, key):
-    return str(config.get(key, True)).lower() not in ("false", "0", "off", "no")
 
 
 class QueueOverview:
@@ -68,13 +60,11 @@ class QueueOverview:
             if enabled(config, "queue"):
                 runs = (
                     db.query(TelegramQueueRun)
-                    .filter_by(destination=destination(config))
+                    .filter_by(destination=destination(config), finished_at=None)
                     .all()
                 )
                 for run in runs:
-                    run.pin_blocked = False
-                    if not run.finished_at:
-                        run.last_text = ""
+                    run.last_text = ""
                 active = [
                     row[0]
                     for row in db.query(UploadTask.id).filter(
@@ -247,191 +237,57 @@ class QueueOverview:
                     .all()
                 )
                 for run in runs:
-                    if run.finished_at:
-                        delivery = (
-                            self._deliveries(db, config)
-                            .filter_by(scope=f"queue-overview:{run.id}")
-                            .first()
-                        )
-                        # 完整总览已更新成功才发底部总结；两个消息各自独立重试。
-                        if delivery and delivery.message_id and not delivery.pending:
-                            text = run.last_text.split("\n")
-                            summary = "\n".join(
-                                [
-                                    text[0],
-                                    text[1],
-                                    *[
-                                        line
-                                        for line in text
-                                        if line.startswith(
-                                            (
-                                                "✅ 上传",
-                                                "⏭️",
-                                                "❌",
-                                                "已完成 ",
-                                                "本轮开始",
-                                            )
-                                        )
-                                    ],
-                                    "完整统计见本轮总览消息。",
-                                ]
-                            )
-                            pages = summary_pages(
-                                summary, completed_media_lines(db, run)
-                            )
-                            if all(
-                                self.dispatcher.submit(
-                                    config,
-                                    (
-                                        f"queue-final-extra:{run.id}:{page}"
-                                        if page
-                                        else f"queue-final:{run.id}"
-                                    ),
-                                    content,
-                                    event="queue",
-                                )
-                                for page, content in enumerate(pages)
-                            ):
-                                run.summary_queued = True
-                        continue
-                    tasks, counts, active, operations = self._state(db, run)
-                    busy = active or counts["queued"] or operations["pending"]
-                    if busy:
-                        run.idle_since = None
-                    elif run.idle_since is None:
-                        run.idle_since = now
-                    elif (now - run.idle_since).total_seconds() >= int(
-                        config.get("queue_idle_seconds", 120)
-                    ):
-                        run.finished_at = now
-                    text = self._text(run, tasks, counts, active, operations)
-                    if text != run.last_text and (
+                    published_at = now
+                    if (
                         run.finished_at
-                        or run.last_published_at is None
+                        and run.last_text
+                        and run.last_published_at
+                        and run.last_published_at >= run.finished_at
+                    ):
+                        # 升级前已生成最终总览的轮次，沿用冻结的统计和时间。
+                        text, published_at = run.last_text, run.last_published_at
+                    else:
+                        tasks, counts, active, operations = self._state(db, run)
+                        if not run.finished_at:
+                            busy = active or counts["queued"] or operations["pending"]
+                            if busy:
+                                run.idle_since = None
+                            elif run.idle_since is None:
+                                run.idle_since = now
+                            elif (now - run.idle_since).total_seconds() >= int(
+                                config.get("queue_idle_seconds", 120)
+                            ):
+                                run.finished_at = now
+                        text = self._text(run, tasks, counts, active, operations)
+
+                    if run.finished_at:
+                        self._stage_finished(db, config, run, text, published_at)
+                    elif text != run.last_text and (
+                        run.last_published_at is None
                         or (now - run.last_published_at).total_seconds() >= 5
                     ):
-                        if self.dispatcher.submit(
+                        if self.dispatcher.stage(
+                            db,
                             config,
                             f"queue-overview:{run.id}",
                             text + f"\n更新于 {now:%H:%M:%S}",
-                            terminal=bool(run.finished_at),
-                            event="queue",
+                            terminal=False,
                             restart=True,
                         ):
                             run.last_text, run.last_published_at = text, now
             db.commit()
 
-    def control_once(self):
-        """后台逐条置顶／取消旧置顶，不清除用户或其他机器人的置顶。"""
-        if not self.configs:
-            return False
-        d = self.dispatcher
-        if not d.send_lock.acquire(blocking=False):
-            return False
-        try:
-            if time.monotonic() < d.next_request:
-                return False
-            with d.lock, get_session_local()() as db:
-                operation = None
-                for key, config in list(self.configs.items()):
-                    if not flag(config, "auto_pin_queue"):
-                        continue
-                    run = (
-                        db.query(TelegramQueueRun)
-                        .filter_by(destination=key)
-                        .order_by(TelegramQueueRun.id.desc())
-                        .first()
-                    )
-                    if not run:
-                        continue
-                    message = (
-                        self._deliveries(db, config)
-                        .filter_by(scope=f"queue-overview:{run.id}")
-                        .first()
-                    )
-                    if not message or not message.message_id:
-                        continue
-                    if run.pin_blocked or (
-                        run.pin_retry_at and run.pin_retry_at > datetime.now()
-                    ):
-                        continue
-                    if run.pinned_message_id != message.message_id:
-                        operation = (
-                            run.id,
-                            "pinChatMessage",
-                            message.message_id,
-                            dict(config),
-                        )
-                    else:
-                        old = (
-                            db.query(TelegramQueueRun)
-                            .filter(
-                                TelegramQueueRun.destination == key,
-                                TelegramQueueRun.id < run.id,
-                                TelegramQueueRun.pinned_message_id.is_not(None),
-                                TelegramQueueRun.unpin_done.is_(False),
-                            )
-                            .order_by(TelegramQueueRun.id)
-                            .first()
-                        )
-                        if old:
-                            if old.pin_blocked or (
-                                old.pin_retry_at and old.pin_retry_at > datetime.now()
-                            ):
-                                continue
-                            operation = (
-                                old.id,
-                                "unpinChatMessage",
-                                old.pinned_message_id,
-                                dict(config),
-                            )
-                    if operation:
-                        break
-            if not operation:
-                return False
-            run_id, method, message_id, config = operation
-            payload = {
-                "chat_id": str(config["chat_id"]).strip(),
-                "message_id": message_id,
-            }
-            if method == "pinChatMessage":
-                payload["disable_notification"] = True
-            ok, blocked, delay = False, False, 3
-            try:
-                response = requests.post(
-                    f"https://api.telegram.org/bot{str(config['bot_token']).strip()}/{method}",
-                    json=payload,
-                    timeout=10,
-                )
-                data = response.json()
-                ok = bool(data.get("ok"))
-                if not ok:
-                    blocked = response.status_code in (400, 401, 403, 404)
-                    delay = max(
-                        3, float(data.get("parameters", {}).get("retry_after", 10))
-                    )
-                    logger.warning(
-                        "Telegram 总览置顶操作未完成（HTTP %s），请检查 Bot 权限或等待重试",
-                        response.status_code,
-                    )
-            except Exception:
-                logger.warning("Telegram 总览置顶请求失败，稍后重试")
-                delay = 10
-            with d.lock, get_session_local()() as db:
-                run = db.get(TelegramQueueRun, run_id)
-                if ok:
-                    if method == "pinChatMessage":
-                        run.pinned_message_id = message_id
-                    else:
-                        run.unpin_done = True
-                    run.pin_failures = 0
-                else:
-                    run.pin_failures += 1
-                    run.pin_blocked = blocked
-                    delay = max(delay, min(300, 2 ** min(run.pin_failures, 8)))
-                run.pin_retry_at = datetime.now() + timedelta(seconds=delay)
-                db.commit()
-                d.next_request = time.monotonic() + delay
-            return True
-        finally:
-            d.send_lock.release()
+    def _stage_finished(self, db, config, run, text, published_at):
+        # 和结束状态一同提交，重启后由原投递记录继续编辑同一条消息。
+        pages = summary_pages(
+            text + f"\n更新于 {published_at:%H:%M:%S}",
+            completed_media_lines(db, run),
+        )
+        self.dispatcher.stage(db, config, f"queue-overview:{run.id}", pages[0])
+        for page, content in enumerate(pages[1:], start=1):
+            self.dispatcher.stage(
+                db, config, f"queue-final-extra:{run.id}:{page}", content
+            )
+        run.last_text = text
+        run.last_published_at = published_at
+        run.summary_queued = True

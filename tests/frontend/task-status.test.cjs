@@ -114,7 +114,10 @@ for (const [action,legacy,expected] of [['',true,'delete'],['',false,'keep'],['k
 
 test('Telegram 页面显示独立通知开关和明确的额外频道说明', () => {
     const p = page([]);
-    for (const [key,label] of [['compact_mode','批量简洁模式'],['notify_queue','队列总览'],['auto_pin_queue','自动置顶队列总览'],['notify_success','上传成功及重试解决'],['notify_failure','上传或识别失败'],['notify_skipped','重复资源跳过'],['notify_post_upload','上传后移动／删除']]) {
+    p.run('state.config = {telegram: {notify_queue: true, auto_pin_queue: true}}');
+    assert.equal(p.run("configEntries('telegram').some(([key]) => key === 'auto_pin_queue')"), false);
+    assert.match(p.run("renderConfigField('telegram', 'notify_queue', true)"), /最终统计和片单写回同一条消息/);
+    for (const [key,label] of [['compact_mode','批量简洁模式'],['notify_queue','队列总览'],['notify_success','上传成功及重试解决'],['notify_failure','上传或识别失败'],['notify_skipped','重复资源跳过'],['notify_post_upload','上传后移动／删除']]) {
         const html=p.run(`renderConfigField('telegram',${JSON.stringify(key)},true)`);
         assert.ok(html.includes(label));
         assert.ok(html.includes(`name="telegram.${key}"`));
@@ -124,7 +127,6 @@ test('Telegram 页面显示独立通知开关和明确的额外频道说明', ()
         ['thread_id', '仅群组话题需要填写'],
         ['compact_mode', '总览保持 5 秒刷新'],
         ['notify_queue', '每轮独立总览'],
-        ['auto_pin_queue', '置顶新一轮总览后'],
     ]) {
         const html = p.run(`renderConfigField('telegram',${JSON.stringify(key)},'')`);
         const helpId = `cfg-telegram-${key}-help`;

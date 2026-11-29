@@ -151,7 +151,6 @@ DEFAULT_CONFIG = {
         "queue_idle_seconds": 120,
         "failure_window_seconds": 60,
         "notify_queue": True,
-        "auto_pin_queue": True,
         "notify_progress": True,
         "notify_success": True,
         "notify_failure": True,

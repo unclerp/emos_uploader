@@ -726,7 +726,7 @@ function configEntries(section) {
     return Object.entries(state.config?.[section] || {}).filter(([key]) =>
         (section !== 'manual_rules' || !key.startsWith('rule') || key === 'rules') &&
         (section !== 'processing' || key !== 'delete_after_upload') &&
-        (section !== 'telegram' || key !== 'channel_chat_id') &&
+        (section !== 'telegram' || !['channel_chat_id', 'auto_pin_queue'].includes(key)) &&
         (section !== 'recycle_clean' || key !== 'notify_telegram'));
 }
 
@@ -911,8 +911,8 @@ function renderConfigField(section, key, value) {
         inputHtml = `<input type="text" id="${inputId}" name="${inputName}" value="${escapeHtml(String(value))}" autocomplete="off" data-lpignore="true" data-1p-ignore="true" spellcheck="false">`;
     }
 
-    const telegramLabels = {enabled:'启用 Telegram 通知',bot_token:'Bot Token',chat_id:'接收通知的 Chat ID',thread_id:'群组话题 ID',channel_chat_id:'额外推送频道（可选）',compact_mode:'批量简洁模式',queue_idle_seconds:'本轮结束空闲等待（秒）',failure_window_seconds:'失败合并窗口（秒）',notify_queue:'队列总览',auto_pin_queue:'自动置顶队列总览',notify_progress:'上传进度',notify_success:'上传成功及重试解决',notify_failure:'上传或识别失败',notify_skipped:'重复资源跳过',notify_post_upload:'上传后移动／删除',notify_links:'网盘链接和秒传信息',notify_recycle:'回收站清理结果',poll_interval:'轮询间隔（秒）'};
-    const telegramHelp = {compact_mode:'总览保持 5 秒刷新并显示单文件进度；普通成功、跳过和移动成功不另发。失败合并提醒，操作失败独立提醒。关闭恢复详细模式；关闭队列总览时自动使用详细模式。',notify_queue:'每轮独立总览，统计成功、跳过、失败、处理中和等待；结束后另发简短总结。',auto_pin_queue:'置顶新一轮总览后，仅取消上一轮总览的置顶。群组或频道需授予 Bot 对应的置顶权限。',thread_id:'仅群组话题需要填写；普通聊天、群组或频道请留空。',channel_chat_id:'填写后将网盘链接和秒传信息发到该频道；留空则使用本区的 Chat ID 和话题。',enabled:'需同时填写 Bot Token 和接收通知的 Chat ID；通知在后台发送。'};
+    const telegramLabels = {enabled:'启用 Telegram 通知',bot_token:'Bot Token',chat_id:'接收通知的 Chat ID',thread_id:'群组话题 ID',channel_chat_id:'额外推送频道（可选）',compact_mode:'批量简洁模式',queue_idle_seconds:'本轮结束空闲等待（秒）',failure_window_seconds:'失败合并窗口（秒）',notify_queue:'队列总览',notify_progress:'上传进度',notify_success:'上传成功及重试解决',notify_failure:'上传或识别失败',notify_skipped:'重复资源跳过',notify_post_upload:'上传后移动／删除',notify_links:'网盘链接和秒传信息',notify_recycle:'回收站清理结果',poll_interval:'轮询间隔（秒）'};
+    const telegramHelp = {compact_mode:'总览保持 5 秒刷新并显示单文件进度；普通成功、跳过和移动成功不另发。失败合并提醒，操作失败独立提醒。关闭恢复详细模式；关闭队列总览时自动使用详细模式。',notify_queue:'每轮独立总览，统计成功、跳过、失败、处理中和等待；结束后把最终统计和片单写回同一条消息。',thread_id:'仅群组话题需要填写；普通聊天、群组或频道请留空。',channel_chat_id:'填写后将网盘链接和秒传信息发到该频道；留空则使用本区的 Chat ID 和话题。',enabled:'需同时填写 Bot Token 和接收通知的 Chat ID；通知在后台发送。'};
     if (['telegram', 'telegram_cloud', 'telegram_seek'].includes(section)) {
         label = telegramLabels[key] || key;
         help = telegramHelp[key];

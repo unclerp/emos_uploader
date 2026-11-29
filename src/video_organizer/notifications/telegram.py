@@ -522,14 +522,8 @@ class TelegramDispatcher:
                 self.failures.tick()
             except Exception:
                 logger.warning("Telegram 失败汇总暂不可用，稍后重试")
-            controlled = False
             try:
-                controlled = self.overview.control_once()
-            except Exception:
-                logger.warning("Telegram 总览置顶暂不可用，稍后重试")
-            try:
-                if not controlled:
-                    self.send_once()
+                self.send_once()
             except Exception:
                 logger.warning("Telegram 投递暂不可用，稍后重试")
             self.wake.wait(1)
