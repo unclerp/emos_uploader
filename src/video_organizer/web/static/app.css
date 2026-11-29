@@ -425,6 +425,14 @@ table .col-actions { min-width: 110px; }
 .form-group { margin-bottom: 16px; }
 .form-label { display: block; font-size: 0.8125rem; font-weight: 600; margin-bottom: 6px; color: var(--text-secondary); }
 .form-label-row { display: flex; align-items: center; gap: 6px; }
+.manual-directory-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.manual-directory-controls [hidden] { display: none; }
+.manual-directory-control:not([hidden]) {
+    display: flex; align-items: center; gap: 8px; min-width: 0;
+    flex: 0 1 240px;
+}
+.manual-directory-controls .form-label { margin-bottom: 0; white-space: nowrap; }
+.manual-directory-control .form-select { min-width: 0; }
 .form-input, .form-select, .form-textarea {
     width: 100%; padding: 10px 13px; border-radius: var(--radius-md);
     border: 1px solid var(--border); background: var(--bg-secondary);
@@ -971,6 +979,7 @@ th, td, .config-field-label, .stat-label, .nav-item, .cnav-item,
 
 /* --- 768px --- */
 @media (max-width: 768px) {
+    .manual-directory-control:not([hidden]) { flex: 1 1 130px; }
     .sidebar { transform: translateX(-100%); }
     .sidebar.show { transform: translateX(0); }
     .main-content { margin-left: 0; padding: 16px 14px 80px; }

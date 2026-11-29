@@ -17,7 +17,7 @@ const state = {
     selectedFiles: [],
     manualMounts: [],
     manualDocker: null,
-    manualDirectory: { settingsKey: null, current: '', selectedFile: '', browseRequestId: 0 },
+    manualDirectory: { settingsKey: null, current: '', selectedFile: '', shortcuts: [], browseRequestId: 0 },
     organizeProvider: 'p123',
     organizePollTimer: null,
     organizeIdsByProvider: {},
@@ -87,6 +87,7 @@ function cacheElements() {
     el.autoScrollCheck = document.getElementById('autoScrollCheck');
     el.liveLogCheck = document.getElementById('liveLogCheck');
     el.manualFilePath = document.getElementById('manualFilePath');
+    el.manualRootControl = document.getElementById('manualRootControl');
     el.manualRootSelect = document.getElementById('manualRootSelect');
     el.manualDirectorySelect = document.getElementById('manualDirectorySelect');
     el.manualCurrentDirectory = document.getElementById('manualCurrentDirectory');
@@ -1382,15 +1383,15 @@ function refreshManualDirectories() {
     if (state.manualDirectory.settingsKey === settingsKey) return;
     state.manualDirectory.settingsKey = settingsKey;
     const initial = roots.find(root => root.default) || roots[0];
+    el.manualRootControl.hidden = roots.length < 2;
     el.manualRootSelect.disabled = !initial;
     el.manualDirectorySelect.disabled = !initial;
     el.manualRootSelect.innerHTML = roots.map(root =>
         `<option value="${escapeHtml(root.path)}">${escapeHtml(root.path)}</option>`
     ).join('');
     if (!initial) {
-        el.manualDirectorySelect.innerHTML = '';
+        state.manualDirectory.shortcuts = [];
         useManualDirectory('');
-        el.manualCurrentDirectory.textContent = '未检测到数据挂载';
         return;
     }
     el.manualRootSelect.value = initial.path;
@@ -1408,11 +1409,22 @@ function selectManualRoot(path) {
         choices.unshift({name: '根目录', path});
     }
     const initial = choices.find(item => item.default) || choices[0];
-    el.manualDirectorySelect.innerHTML = choices.map(item =>
+    state.manualDirectory.shortcuts = choices;
+    useManualDirectory(initial.path);
+}
+
+function updateManualDirectoryDisplay(path) {
+    const choices = state.manualDirectory.shortcuts;
+    const current = path && !choices.some(item => item.path === path)
+        ? [...choices, {path, name: path.split('/').filter(Boolean).pop() || path}]
+        : choices;
+    el.manualDirectorySelect.innerHTML = current.map(item =>
         `<option value="${escapeHtml(item.path)}">${escapeHtml(item.name)}</option>`
     ).join('');
-    el.manualDirectorySelect.value = initial.path;
-    useManualDirectory(initial.path);
+    el.manualDirectorySelect.value = path;
+    el.manualDirectorySelect.title = path;
+    el.manualCurrentDirectory.hidden = Boolean(path);
+    el.manualCurrentDirectory.textContent = path ? '' : '未检测到数据挂载';
 }
 
 function useManualDirectory(path) {
@@ -1420,7 +1432,7 @@ function useManualDirectory(path) {
     state.manualDirectory.current = path;
     state.manualDirectory.selectedFile = '';
     el.manualFilePath.value = '';
-    el.manualCurrentDirectory.textContent = path;
+    updateManualDirectoryDisplay(path);
 }
 
 function manualDirectoryStart() {
@@ -1446,7 +1458,7 @@ function showBrowseModal(data) {
 
     let html = `<div class="file-browser"><div class="file-browser-header">
         ${data.parent ? `<button class="btn btn-secondary btn-sm" data-path="${escapeHtml(data.parent)}" data-type="parent">..</button>` : ''}
-        <div class="file-browser-path">${escapeHtml(data.path) || '根目录'}</div>
+        <div class="file-browser-path" title="${escapeHtml(data.path)}">${escapeHtml(data.path) || '根目录'}</div>
         ${data.path ? '<button type="button" class="btn btn-secondary btn-sm" data-use-manual-directory>使用此目录</button>' : ''}
     </div><div class="file-list">`;
 
@@ -1508,7 +1520,7 @@ async function browsePath(path) {
         if (requestId !== state.manualDirectory.browseRequestId) return;
         if (result.path) {
             state.manualDirectory.current = result.path;
-            el.manualCurrentDirectory.textContent = result.path;
+            updateManualDirectoryDisplay(result.path);
             if (el.manualFilePath.value.trim() === path && path !== state.manualDirectory.selectedFile) {
                 el.manualFilePath.value = '';
             }

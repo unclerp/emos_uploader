@@ -264,6 +264,7 @@ test('手动处理按配置列出目录，以当前目录浏览和扫描并保�
     const p = page([]);
     const result = await p.run(`
         el.manualRootSelect = {};
+        el.manualRootControl = {};
         el.manualDirectorySelect = {};
         el.manualFilePath = {value: ''};
         el.manualCurrentDirectory = {};
@@ -291,23 +292,38 @@ test('手动处理按配置列出目录，以当前目录浏览和扫描并保�
         (async () => {
             refreshManualDirectories();
             const roots = el.manualRootSelect.innerHTML;
+            const multipleRootsVisible = !el.manualRootControl.hidden;
             const options = el.manualDirectorySelect.innerHTML;
             await browseFile();
             await browsePath('/input/剧集/日剧/子目录');
+            const nestedPath = el.manualDirectorySelect.value;
+            const nestedPathTitle = el.manualDirectorySelect.title;
+            const nestedLabel = el.manualDirectorySelect.innerHTML;
             selectFile('/input/剧集/日剧/子目录/单集.mkv');
             await scanDirToFileList();
             selectManualRoot('/other');
             await browseFile();
             selectManualRoot('/archive');
             await browseFile();
+            state.manualMounts = ['/input'];
+            refreshManualDirectories();
+            const singleRootHidden = el.manualRootControl.hidden;
+            const currentPathHidden = el.manualCurrentDirectory.hidden;
             state.config.manual_processing.roots = [];
             state.manualMounts = [];
             refreshManualDirectories();
             return JSON.stringify({actions, roots, options, current: el.manualCurrentDirectory.textContent,
+                multipleRootsVisible, singleRootHidden, currentPathHidden, nestedPath, nestedPathTitle, nestedLabel,
                 paths: state.selectedFiles.map(item => item.path)});
         })();
     `);
     const data = JSON.parse(result);
+    assert.equal(data.multipleRootsVisible, true);
+    assert.equal(data.singleRootHidden, true);
+    assert.equal(data.currentPathHidden, true);
+    assert.equal(data.nestedPath, '/input/剧集/日剧/子目录');
+    assert.equal(data.nestedPathTitle, data.nestedPath);
+    assert.match(data.nestedLabel, />子目录<\/option>/);
     assert.equal((data.roots.match(/value="\/input"/g) || []).length, 1);
     assert.match(data.roots, /value="\/archive"/);
     assert.match(data.options, /电影.*日剧/);
