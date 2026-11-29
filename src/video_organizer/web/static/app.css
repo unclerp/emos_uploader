@@ -715,7 +715,7 @@ table .col-actions { min-width: 110px; }
 
 /* --- Content area --- */
 .config-content {
-    flex: 1; padding: 20px 24px; overflow-y: auto; max-height: 600px;
+    flex: 1; min-width: 0; padding: 20px 24px;
 }
 #config-editor { animation: fadeSlideIn 0.25s ease; }
 @keyframes fadeSlideIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
@@ -992,7 +992,7 @@ th, td, .config-field-label, .stat-label, .nav-item, .cnav-item,
     .cnav-group-title { display: none; }
     .cnav-header { display: none; }
     .cnav-item { padding: 6px 10px; font-size: 0.75rem; white-space: nowrap; }
-    .config-content { max-height: none; padding: 16px 14px; }
+    .config-content { padding: 16px 14px; }
     .config-grid { grid-template-columns: 1fr; }
 
     .card-header { flex-direction: column; align-items: flex-start; }

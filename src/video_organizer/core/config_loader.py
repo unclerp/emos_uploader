@@ -143,6 +143,7 @@ DEFAULT_CONFIG = {
     },
     "telegram": {
         "enabled": True,
+        "display_name": "",
         "bot_token": "",
         "chat_id": "",
         "thread_id": "",

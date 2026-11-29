@@ -1,12 +1,16 @@
 """兼容旧版 Telegram 配置，并解析独立的网盘通知目的地。"""
 
 
-def cloud_config(config):
-    if "telegram_cloud" in config:
-        return dict(config["telegram_cloud"])
-    return legacy_cloud_config(
-        config.get("telegram", {}), config.get("recycle_clean", {})
+def cloud_config(config, *, for_delivery=False):
+    upload = config.get("telegram", {})
+    cloud = (
+        dict(config["telegram_cloud"])
+        if "telegram_cloud" in config
+        else legacy_cloud_config(upload, config.get("recycle_clean", {}))
     )
+    if for_delivery:
+        cloud["display_name"] = upload.get("display_name", "")
+    return cloud
 
 
 def legacy_cloud_config(upload, recycle=None):

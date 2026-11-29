@@ -21,6 +21,7 @@ from video_organizer.upload.p123_uploader import P123Uploader
 from video_organizer.upload.yun139_uploader import Yun139Uploader
 from video_organizer.upload.cloud189_uploader import Cloud189Uploader
 from video_organizer.core.effective_config import normalize_config
+from video_organizer.core.recycle_cleaner.cleaner import RecycleCleaner
 
 CFG = {
     "bot_token": "123456:private-test-token",
@@ -62,6 +63,41 @@ def due(dispatcher):
             {TelegramDelivery.next_attempt_at: datetime.now() - timedelta(seconds=1)}
         )
         db.commit()
+
+
+def test_machine_display_name_does_not_change_delivery_identity(env):
+    config = {**CFG, "display_name": "  hd-ca  "}
+    with session.get_session_local()() as db:
+        env.d.stage(db, config, "queue-overview:7", "📋 本轮队列总览", terminal=False)
+        env.d.stage(db, config, "seek:formatted:1", "🎬 EMOS 求片提醒")
+        db.commit()
+    saved = {row["scope"]: row for row in rows()}
+    overview = saved["queue-overview:7"]
+    assert overview["text"] == "[hd-ca] 📋 本轮队列总览"
+    assert saved["seek:formatted:1"]["text"] == "🎬 EMOS 求片提醒"
+
+    with session.get_session_local()() as db:
+        env.d.stage(
+            db, dict(config, display_name=" "), "queue-overview:7", "✅ 本轮全部完成"
+        )
+        db.commit()
+    updated = next(row for row in rows() if row["scope"] == "queue-overview:7")
+    assert updated["identity"] == overview["identity"]
+    assert updated["text"] == "✅ 本轮全部完成"
+
+
+def test_cloud_delivery_inherits_machine_name_from_upload_config(env):
+    cloud = dict(CFG, enabled=True, notify_links=True, notify_recycle=True)
+    upload = dict(CFG, display_name="ovh-de-48t", _cloud=cloud)
+    assert tg.notify_channel(upload, "网盘链接", "123")
+    cleaner = RecycleCleaner({"telegram": upload, "telegram_cloud": cloud})
+    assert env.d.submit(
+        cleaner.telegram_config, "recycle:1", "清理结果", event="recycle"
+    )
+    assert {row["text"] for row in rows()} == {
+        "[ovh-de-48t] 网盘链接",
+        "[ovh-de-48t] 清理结果",
+    }
 
 
 def response(status=200, message_id=71, description="", parameters=None):

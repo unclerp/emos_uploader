@@ -63,9 +63,15 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def safe_text(config, text):
+def safe_text(config, text, *, show_display_name=True):
+    text = str(text)
+    if show_display_name:
+        name = " ".join(str(config.get("display_name") or "").split())[:40]
+        if name:
+            text = f"[{name}] {text}"
     token = str(config.get("bot_token", "") or "").strip()
-    text = str(text).replace(token, "[REDACTED]") if token else str(text)
+    if token:
+        text = text.replace(token, "[REDACTED]")
     return text.encode("utf-16-le")[:8000].decode("utf-16-le", errors="ignore")
 
 
@@ -343,7 +349,7 @@ class TelegramDispatcher:
         if thread_id and (not thread_id.isdigit() or int(thread_id) <= 0):
             raise ValueError("thread_id 必须为正整数")
         identity = digest("\0".join((bot_key, chat_id, thread_id, scope)))
-        text = safe_text(config, text)
+        text = safe_text(config, text, show_display_name=not scope.startswith("seek:"))
         row = db.get(TelegramDelivery, identity)
         if row is not None and row.terminal and not terminal and not restart:
             return False
@@ -684,7 +690,9 @@ def cloud_link_config(config, destination=None):
             upload["channel_chat_id"] = destination
         cloud = legacy_cloud_config(upload)
     settings = link_config(cloud)
-    return settings if enabled(settings, "links") else {}
+    if not enabled(settings, "links"):
+        return {}
+    return dict(settings, display_name=config.get("display_name", ""))
 
 
 def notify_channel(config, text, scope, destination=None):

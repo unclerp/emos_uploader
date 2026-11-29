@@ -120,6 +120,11 @@ def normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
         if section not in result:
             continue
         telegram = result[section]
+        if section == "telegram" and "display_name" in telegram:
+            name = " ".join(str(telegram["display_name"] or "").split())
+            if len(name) > 40:
+                raise ValueError("Telegram 机器显示名最多 40 个字符")
+            telegram["display_name"] = name
         for key in ("bot_token", "chat_id", "channel_chat_id", "thread_id"):
             if key in telegram:
                 telegram[key] = str(telegram[key] or "").strip()

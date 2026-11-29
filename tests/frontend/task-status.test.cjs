@@ -197,6 +197,14 @@ test('Telegram Token 字段保持密码输入，话题 ID 可留空', () => {
     assert.match(p.run("renderConfigField('telegram','thread_id','')"),/普通聊天、群组或频道请留空/);
 });
 
+test('Telegram 机器显示名显示在上传通知设置，可留空', () => {
+    const p = page([]);
+    const field = p.run("renderConfigField('telegram','display_name','')");
+    assert.match(field, /name="telegram.display_name" value=""/);
+    assert.match(field, /机器显示名/);
+    assert.match(field, /留空沿用原文案/);
+});
+
 test('手动规则切换编辑模式后，填法说明仍关联当前字段', () => {
     const p = page([]);
     const list = p.run(`

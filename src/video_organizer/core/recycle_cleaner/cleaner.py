@@ -163,7 +163,9 @@ class RecycleCleaner:
         self.slots = parse_time_slots(self.daily_at)
 
         self.telegram_config = (
-            telegram_config if telegram_config is not None else cloud_config(config)
+            telegram_config
+            if telegram_config is not None
+            else cloud_config(config, for_delivery=True)
         )
         self._provider_factory = provider_factory or (
             lambda name: create_provider(name, self._config)
@@ -242,7 +244,7 @@ class RecycleCleaner:
             section.get("daily_at", DEFAULT_DAILY_AT) or DEFAULT_DAILY_AT
         )
         self.slots = parse_time_slots(self.daily_at)
-        self.telegram_config = cloud_config(config)
+        self.telegram_config = cloud_config(config, for_delivery=True)
 
         fingerprint = self._credentials_fingerprint(config)
         if fingerprint != self._config_fp:
