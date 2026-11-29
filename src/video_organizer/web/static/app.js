@@ -15,6 +15,7 @@ const state = {
     taskTotal: 0,
     taskPageSize: 20,
     selectedFiles: [],
+    manualDirectory: { settingsKey: null, current: '', selectedFile: '', browseRequestId: 0 },
     organizeProvider: 'p123',
     organizePollTimer: null,
     organizeIdsByProvider: {},
@@ -84,6 +85,8 @@ function cacheElements() {
     el.autoScrollCheck = document.getElementById('autoScrollCheck');
     el.liveLogCheck = document.getElementById('liveLogCheck');
     el.manualFilePath = document.getElementById('manualFilePath');
+    el.manualDirectorySelect = document.getElementById('manualDirectorySelect');
+    el.manualCurrentDirectory = document.getElementById('manualCurrentDirectory');
     el.browseFileBtn = document.getElementById('browseFileBtn');
     el.forceProcessCheck = document.getElementById('forceProcessCheck');
     el.addToFileListBtn = document.getElementById('addToFileListBtn');
@@ -183,6 +186,7 @@ function bindEvents() {
     el.logFileSelect.addEventListener('change', loadLogContent);
     el.liveLogCheck.addEventListener('change', toggleLiveLog);
     el.browseFileBtn.addEventListener('click', browseFile);
+    el.manualDirectorySelect.addEventListener('change', () => useManualDirectory(el.manualDirectorySelect.value));
     el.addToFileListBtn.addEventListener('click', addToFileList);
     el.previewFileBtn.addEventListener('click', previewFile);
     el.scanDirBtn.addEventListener('click', scanDirToFileList);
@@ -312,6 +316,7 @@ function switchPage(pageName) {
     if (pageName === 'downloaders') loadDownloaderConfigs();
     if (pageName === 'users') { loadUsers(); loadApiKeys(); }
     if (pageName === 'organize') { loadOrganizeStatus(); loadRecycleStatus(); }
+    if (pageName === 'manual') refreshManualDirectories();
 }
 
 function switchTaskTab(tabName) {
@@ -687,6 +692,7 @@ async function loadConfig() {
     try {
         state.config = await loadConfigFromApi();
         state.config.release_group_mapping ||= {};
+        refreshManualDirectories();
         refreshConfigApplicationStatus();
         setupConfigNav();
         setupConfigSearch();
@@ -720,6 +726,7 @@ function updateConfigBadges() {
             item.appendChild(badge);
         }
         badge.textContent = section === '__llm_providers' ? _dbLlmProviders.length :
+            section === 'manual_processing' ? 1 + (state.config?.manual_processing?.directories?.length || 0) :
             section === 'release_group_mapping' ? 1 : configEntries(section).length;
     });
 }
@@ -777,6 +784,10 @@ function renderConfigEditor() {
     }
     if (section === '__llm_providers') {
         renderLlmProviders();
+        return;
+    }
+    if (section === 'manual_processing') {
+        renderManualDirectoryConfig();
         return;
     }
     renderIniConfigEditor(section);
@@ -848,6 +859,62 @@ function getSectionLabel(section) {
     return labels[section] || section;
 }
 
+function manualShortcutRow(entry = {}) {
+    return `<tr>
+        <td><input type="text" class="form-input" data-manual-name aria-label="显示名称" value="${escapeHtml(entry.name || '')}"></td>
+        <td><input type="text" class="form-input" data-manual-path aria-label="相对路径" value="${escapeHtml(entry.path || '')}"></td>
+        <td><input type="radio" name="manualDirectoryDefault" aria-label="设为默认目录"${entry.default ? ' checked' : ''}></td>
+        <td><button type="button" class="btn btn-danger btn-sm" data-remove-directory>移除</button></td>
+    </tr>`;
+}
+
+function renderManualDirectoryConfig() {
+    const settings = state.config?.manual_processing || {};
+    const rootId = 'cfg-manual_processing-root_dir';
+    el.configEditor.innerHTML = `<div class="config-section-title">手动处理</div>
+        <div class="config-field">
+            <div class="config-field-label">
+                <label for="${rootId}">数据根目录</label>
+                ${renderFieldHelp(rootId, '数据根目录', '填写 Uploader 容器能读取的绝对路径，例如 /input。快捷目录留空时直接从这里浏览。')}
+            </div>
+            <input type="text" id="${rootId}" value="${escapeHtml(settings.root_dir || '/input')}" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="config-table-wrap">
+            <table class="config-table">
+                <thead><tr>
+                    <th>显示名称</th>
+                    <th>相对路径 ${renderFieldHelp('manual-shortcut-path', '相对路径', '相对于数据根目录填写，例如 剧集/日剧。填写 . 可把根目录也加入列表。')}</th>
+                    <th>默认</th><th>操作</th>
+                </tr></thead>
+                <tbody id="manualShortcutRows">${(settings.directories || []).map(manualShortcutRow).join('')}</tbody>
+            </table>
+            <div class="add-row-bar"><button type="button" class="btn btn-secondary btn-sm" id="addManualShortcut">添加目录</button></div>
+        </div>`;
+    const rows = document.getElementById('manualShortcutRows');
+    document.getElementById('addManualShortcut').onclick = () => {
+        rows.insertAdjacentHTML('beforeend', manualShortcutRow({default: !rows.children.length}));
+        rows.lastElementChild.querySelector('[data-manual-name]').focus();
+    };
+    rows.onclick = event => {
+        const remove = event.target.closest('[data-remove-directory]');
+        if (!remove) return;
+        remove.closest('tr').remove();
+        if (rows.children.length && !rows.querySelector(':checked')) {
+            rows.querySelector('input[type="radio"]').checked = true;
+        }
+    };
+}
+
+function readManualDirectoryConfig() {
+    const root_dir = document.getElementById('cfg-manual_processing-root_dir').value.trim();
+    const directories = Array.from(document.querySelectorAll('#manualShortcutRows tr'), row => ({
+        name: row.querySelector('[data-manual-name]').value.trim(),
+        path: row.querySelector('[data-manual-path]').value.trim(),
+        default: row.querySelector('input[type="radio"]').checked,
+    }));
+    return {root_dir, directories};
+}
+
 function renderConfigField(section, key, value) {
     const inputId = `cfg-${section}-${key}`;
     const inputName = `${section}.${key}`;
@@ -910,6 +977,10 @@ function renderConfigField(section, key, value) {
         if (section === 'telegram_seek' && key === 'poll_interval') {
             help = '默认 120 秒，从上一次查询结束后开始计时。';
         }
+    }
+    if (section === 'monitoring' && key === 'path_mappings') {
+        label = '路径映射';
+        help = '把下载器返回的目录前缀换成 Uploader 容器能读到的路径。例如把 /downloads/ready 映射为 /input。视频目录还需要在 Docker 中挂载。qB 填了自己的路径映射时优先用自己的。';
     }
     return `<div class="config-field">
         <div class="config-field-label">
@@ -1098,6 +1169,14 @@ async function reloadConfig() {
 }
 
 async function saveConfig() {
+    if (_configCurrentSection === 'manual_processing') {
+        try {
+            const result = await saveConfigToApi('manual_processing', readManualDirectoryConfig());
+            await loadConfig();
+            showConfigApplication(result);
+        } catch (error) { showToast(`保存失败：${error.message}`, 'error'); }
+        return;
+    }
     if (_configCurrentSection === 'manual_rules') {
         try {
             const values = ManualRulesEditor.read();
@@ -1232,24 +1311,56 @@ function stopLiveLog() {
 
 // ===== 手动处理 =====
 
+function refreshManualDirectories() {
+    if (!el.manualDirectorySelect) return;
+    const {root_dir: root = '/input', directories = []} = state.config?.manual_processing || {};
+    const settingsKey = JSON.stringify([root, directories]);
+    if (state.manualDirectory.settingsKey === settingsKey) return;
+    state.manualDirectory.settingsKey = settingsKey;
+    const prefix = root.endsWith('/') ? root : root + '/';
+    const choices = directories.length ? directories.map(item => ({
+        ...item, path: item.path === '.' ? root : prefix + item.path,
+    })) : [{name: '根目录', path: root, default: true}];
+    const initial = choices.find(item => item.default) || choices[0];
+    el.manualDirectorySelect.innerHTML = choices.map(item =>
+        `<option value="${escapeHtml(item.path)}">${escapeHtml(item.name)}</option>`
+    ).join('');
+    el.manualDirectorySelect.value = initial.path;
+    useManualDirectory(initial.path);
+}
+
+function useManualDirectory(path) {
+    state.manualDirectory.browseRequestId++;
+    state.manualDirectory.current = path;
+    state.manualDirectory.selectedFile = '';
+    el.manualFilePath.value = '';
+    el.manualCurrentDirectory.textContent = path;
+}
+
+function manualDirectoryStart() {
+    const typed = el.manualFilePath.value.trim();
+    return typed && typed !== state.manualDirectory.selectedFile
+        ? typed
+        : state.manualDirectory.current;
+}
+
 async function browseFile() {
-    try {
-        const result = await browsePathFromApi(el.manualFilePath.value);
-        showBrowseModal(result);
-    } catch (e) { showToast(`浏览失败: ${e.message}`, 'error'); }
+    await browsePath(manualDirectoryStart());
 }
 
 function showBrowseModal(data) {
     const titleEl = document.getElementById('modalTitle');
     if (titleEl) titleEl.textContent = '选择文件';
+    const prefix = data.path && !data.path.endsWith('/') ? data.path + '/' : data.path;
 
     let html = `<div class="file-browser"><div class="file-browser-header">
         ${data.parent ? `<button class="btn btn-secondary btn-sm" data-path="${escapeHtml(data.parent)}" data-type="parent">..</button>` : ''}
         <div class="file-browser-path">${escapeHtml(data.path) || '根目录'}</div>
+        ${data.path ? '<button type="button" class="btn btn-secondary btn-sm" data-use-manual-directory>使用此目录</button>' : ''}
     </div><div class="file-list">`;
 
     (data.directories || []).forEach(dir => {
-        const fullPath = data.path ? `${data.path}/${dir}` : dir;
+        const fullPath = (prefix || '') + dir;
         html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="dir">
             <svg class="file-icon folder" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2h-8l-2-2z"/></svg>
             <span>${escapeHtml(dir)}</span>
@@ -1258,7 +1369,7 @@ function showBrowseModal(data) {
 
     (data.files || []).forEach(file => {
         const isVideo = ['.mp4','.mkv','.avi','.mov','.wmv','.flv'].includes(file.extension);
-        const fullPath = data.path ? `${data.path}/${file.name}` : file.name;
+        const fullPath = (prefix || '') + file.name;
         html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="file">
             <svg class="file-icon ${isVideo ? 'video' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/>
@@ -1280,6 +1391,8 @@ function showBrowseModal(data) {
         if (parentBtn) {
             parentBtn.addEventListener('click', () => browsePath(parentBtn.dataset.path));
         }
+        const useDirectory = body.querySelector('[data-use-manual-directory]');
+        if (useDirectory) useDirectory.onclick = () => { useManualDirectory(data.path); hideModal(); };
     }
     const footer = document.getElementById('modalFooter');
     if (footer) footer.style.display = 'none';
@@ -1298,13 +1411,25 @@ function onFileListClick(e) {
 }
 
 async function browsePath(path) {
+    const requestId = ++state.manualDirectory.browseRequestId;
     try {
         const result = await browsePathFromApi(path);
+        if (requestId !== state.manualDirectory.browseRequestId) return;
+        if (result.path) {
+            state.manualDirectory.current = result.path;
+            el.manualCurrentDirectory.textContent = result.path;
+            if (el.manualFilePath.value.trim() === path && path !== state.manualDirectory.selectedFile) {
+                el.manualFilePath.value = '';
+            }
+        }
         showBrowseModal(result);
-    } catch (e) { showToast(`浏览失败: ${e.message}`, 'error'); }
+    } catch (e) {
+        if (requestId === state.manualDirectory.browseRequestId) showToast(`浏览失败: ${e.message}`, 'error');
+    }
 }
 
 function selectFile(path) {
+    state.manualDirectory.selectedFile = path;
     el.manualFilePath.value = path;
     hideModal();
 }
@@ -1440,7 +1565,7 @@ async function validateScrape() {
 }
 
 async function scanDirToFileList() {
-    const dirPath = el.manualFilePath.value.trim();
+    const dirPath = manualDirectoryStart();
     if (!dirPath) { showToast('请输入目录路径', 'warning'); return; }
     setButtonLoading(el.scanDirBtn, true);
     try {

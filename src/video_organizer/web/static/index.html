@@ -304,6 +304,11 @@
                                 <span class="cnav-label">监控配置</span>
                                 <span class="cnav-badge">6</span>
                             </a>
+                            <a class="cnav-item" data-section="manual_processing">
+                                <span class="cnav-led"></span>
+                                <span class="cnav-label">手动处理</span>
+                                <span class="cnav-badge">—</span>
+                            </a>
                             <a class="cnav-item" data-section="tmdb">
                                 <span class="cnav-led"></span>
                                 <span class="cnav-label">TMDB 配置</span>
@@ -464,7 +469,12 @@
                 <div class="card">
                     <div class="card-header"><h3 class="card-title">文件处理</h3></div>
                     <div class="form-group">
-                        <label class="form-label">文件路径</label>
+                        <label class="form-label" for="manualDirectorySelect">目录</label>
+                        <select class="form-select" id="manualDirectorySelect"></select>
+                        <p id="manualCurrentDirectory" class="form-label"></p>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="manualFilePath">文件路径</label>
                         <div style="display:flex;gap:12px">
                             <input type="text" class="form-input" id="manualFilePath" placeholder="输入或选择文件路径...">
                             <button class="btn btn-secondary" id="browseFileBtn">浏览...</button>
@@ -710,6 +720,6 @@
     <script src="/static/api.js?v=5cf95359c451"></script>
     <script src="/static/ui.js?v=c30b1b20de40"></script>
     <script src="/static/rules.js?v=d1c9529d32bf"></script>
-    <script src="/static/app.js?v=3726bbfb3744"></script>
+    <script src="/static/app.js?v=268ba8012fdb"></script>
 </body>
 </html>

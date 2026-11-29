@@ -259,3 +259,60 @@ test('手动规则切换编辑模式后，填法说明仍关联当前字段', ()
     assert.match(text, /aria-describedby="manual-rules-text-help"/);
     assert.match(text, /popover="auto">每行一条规则/);
 });
+
+test('手动处理按配置列出目录，以当前目录浏览和扫描并保留已选文件', async () => {
+    const p = page([]);
+    const result = await p.run(`
+        el.manualDirectorySelect = {};
+        el.manualFilePath = {value: ''};
+        el.manualCurrentDirectory = {};
+        el.recursiveScanCheck = {checked: true};
+        setButtonLoading = () => {};
+        renderFileList = () => {};
+        showBrowseModal = () => {};
+        hideModal = () => {};
+        state.config = { manual_processing: { root_dir: '/input', directories: [
+            {name: '电影', path: '电影'},
+            {name: '日剧', path: '剧集/日剧', default: true},
+        ] } };
+        state.selectedFiles = [{path: '/input/原有.mkv', checked: true}];
+        const actions = [];
+        browsePathFromApi = async path => { actions.push(['browse', path]); return {path}; };
+        scanDirectoryViaApi = async (path, recursive) => {
+            actions.push(['scan', path, recursive]);
+            return {files: [path + '/新增.mkv']};
+        };
+        (async () => {
+            refreshManualDirectories();
+            const options = el.manualDirectorySelect.innerHTML;
+            await browseFile();
+            await browsePath('/input/剧集/日剧/子目录');
+            selectFile('/input/剧集/日剧/子目录/单集.mkv');
+            await scanDirToFileList();
+            useManualDirectory('/input/电影');
+            await browseFile();
+            state.config.manual_processing.directories = [];
+            refreshManualDirectories();
+            return JSON.stringify({actions, options, current: el.manualCurrentDirectory.textContent,
+                paths: state.selectedFiles.map(item => item.path)});
+        })();
+    `);
+    const data = JSON.parse(result);
+    assert.match(data.options, /电影.*日剧/);
+    assert.deepEqual(data.actions, [
+        ['browse', '/input/剧集/日剧'],
+        ['browse', '/input/剧集/日剧/子目录'],
+        ['scan', '/input/剧集/日剧/子目录', true],
+        ['browse', '/input/电影'],
+    ]);
+    assert.deepEqual(data.paths, ['/input/原有.mkv', '/input/剧集/日剧/子目录/新增.mkv']);
+    assert.equal(data.current, '/input');
+});
+
+test('监控路径映射说明区分路径替换、Docker 挂载与 qB 自有映射', () => {
+    const p = page([]);
+    const field = p.run("renderConfigField('monitoring','path_mappings',{})");
+    assert.match(field, /下载器返回的目录前缀/);
+    assert.match(field, /Docker 中挂载/);
+    assert.match(field, /qB 填了自己的路径映射时优先用自己的/);
+});

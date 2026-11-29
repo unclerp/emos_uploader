@@ -3,6 +3,7 @@ import sys
 import json
 import configparser
 import logging
+from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from .path_mappings import parse_path_mappings
@@ -19,7 +20,7 @@ DEFAULT_CONFIG = {
         "supported_extensions": [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv"],
         "use_polling": False,
         "polling_interval": 5,
-        "path_mappings": {},  # 用于将下载器返回的路径映射到主机实际路径，例如："/downloads": "F:/Downloads"
+        "path_mappings": {},  # 下载器返回的目录前缀 → Uploader 容器可读的路径
         # 目录监控相关配置
         "enable_directory_monitor": False,
         "directory_watch_dir": "",
@@ -28,6 +29,10 @@ DEFAULT_CONFIG = {
         "directory_scrape_metadata": True,
         "directory_metadata_format": "nfo",
         "directory_polling_interval": 5,
+    },
+    "manual_processing": {
+        "root_dir": "/input",
+        "directories": [],
     },
     "emos": {
         "auth_token": "",
@@ -326,6 +331,47 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return config_dict
 
 
+def normalize_manual_directories(settings):
+    """校验手动处理的根目录和有序快捷目录。"""
+    if not isinstance(settings, dict):
+        raise ValueError("手动处理配置必须是对象")
+    root = Path(str(settings.get("root_dir") or "").strip() or "/input")
+    if "\0" in str(root) or (not root.is_absolute() and root.as_posix() != "/input"):
+        raise ValueError("手动处理的数据根目录必须是绝对路径")
+    directories = settings.get("directories", [])
+    if isinstance(directories, str):
+        try:
+            directories = json.loads(directories)
+        except ValueError:
+            raise ValueError("手动处理的快捷目录必须是 JSON 列表") from None
+    if not isinstance(directories, list):
+        raise ValueError("手动处理的快捷目录必须是列表")
+
+    entries = []
+    seen = set()
+    for item in directories:
+        if not isinstance(item, dict):
+            raise ValueError("每个快捷目录都需要显示名称和相对路径")
+        name = str(item.get("name") or "").strip()
+        relative = str(item.get("path") or "").strip()
+        path = Path(relative)
+        if not name or not relative or "\0" in relative or path.anchor or ".." in path.parts:
+            raise ValueError("快捷目录需要显示名称和根目录下的相对路径")
+        if path in seen:
+            raise ValueError(f"快捷目录重复：{relative}")
+        seen.add(path)
+        is_default = item.get("default", False)
+        if not isinstance(is_default, bool):
+            raise ValueError("快捷目录的默认状态必须是布尔值")
+        entries.append({"name": name, "path": path.as_posix(), "default": is_default})
+    default_count = sum(item["default"] for item in entries)
+    if default_count > 1:
+        raise ValueError("只能设置一个默认快捷目录")
+    if entries and default_count == 0:
+        entries[0]["default"] = True
+    return {"root_dir": root.as_posix(), "directories": entries}
+
+
 def save_default_config(config_path: str) -> None:
     """
     保存默认配置到文件
@@ -343,7 +389,9 @@ def save_default_config(config_path: str) -> None:
 
         config[section] = {}
         for key, value in options.items():
-            if isinstance(value, list):
+            if section == "manual_processing" and key == "directories":
+                config[section][key] = json.dumps(value, ensure_ascii=False)
+            elif isinstance(value, list):
                 config[section][key] = ",".join(value)
             else:
                 config[section][key] = str(value)
@@ -385,6 +433,8 @@ def _config_to_dict(config: configparser.ConfigParser) -> Dict[str, Any]:
                         if section == "manual_rules" and key == "rules":
                             # 不在这里处理，稍后统一处理
                             pass
+                        elif section == "manual_processing" and key == "directories":
+                            config_dict[section][key] = value
                         else:
                             config_dict[section][key] = [
                                 item.strip()
@@ -405,6 +455,10 @@ def _config_to_dict(config: configparser.ConfigParser) -> Dict[str, Any]:
                 else:
                     # 对于未知配置项，保留为字符串
                     config_dict[section][key] = value
+
+    config_dict["manual_processing"] = normalize_manual_directories(
+        config_dict["manual_processing"]
+    )
 
     # 保留不在 DEFAULT_CONFIG 中的自定义节（如 downloader.xxx）
     for section in config.sections():
@@ -577,7 +631,10 @@ def update_config(
                     key.startswith("rule") or key == "_rules_json"
                 ):
                     continue
-                if isinstance(value, list):
+                if section == "manual_processing":
+                    text = json.dumps(value, ensure_ascii=False) if key == "directories" else str(value)
+                    config[section][key] = text.replace("%", "%%")
+                elif isinstance(value, list):
                     try:
                         config[section][key] = ",".join(value)
                     except TypeError:

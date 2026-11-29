@@ -4,7 +4,7 @@ from copy import deepcopy
 import json
 from typing import Dict, Any
 
-from .config_loader import DEFAULT_CONFIG
+from .config_loader import DEFAULT_CONFIG, normalize_manual_directories
 from .path_mappings import parse_path_mappings
 from .manual_rule_engine import ManualRuleEngine
 
@@ -68,12 +68,17 @@ def normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
                     isinstance(default, list)
                     and isinstance(value, str)
                     and key != "rules"
+                    and section != "manual_processing"
                 ):
                     values[key] = [
                         part.strip() for part in value.split(",") if part.strip()
                     ]
             except (ValueError, TypeError):
                 raise ValueError(f"配置项 {label} 的值或范围无效") from None
+    if "manual_processing" in result:
+        result["manual_processing"] = normalize_manual_directories(
+            result["manual_processing"]
+        )
     if result.get("naming"):
         naming_rules = result.setdefault("naming_rules", {})
         for key, value in result["naming"].items():

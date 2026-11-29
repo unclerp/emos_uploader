@@ -9,6 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from video_organizer.core.config_loader import DEFAULT_CONFIG, load_config, update_config
+from video_organizer.core.effective_config import normalize_config
 from video_organizer.core.renamer import VideoRenamer
 from video_organizer.database import config_operations
 from video_organizer.database.models import (
@@ -23,6 +24,31 @@ def client():
     app.include_router(config_routes.router, prefix="/api/config")
     with TestClient(app) as instance:
         yield instance
+
+
+def test_manual_directory_shortcuts_survive_ini_round_trip(tmp_path):
+    path = tmp_path / "config.ini"
+    config = deepcopy(DEFAULT_CONFIG)
+    config.pop("manual_processing")
+    update_config(config, str(path))
+    assert load_config(str(path))["manual_processing"] == {
+        "root_dir": "/input",
+        "directories": [],
+    }
+
+    config["manual_processing"] = {
+        "root_dir": str(tmp_path / "media100%"),
+        "directories": [
+            {"name": "电影,经典", "path": "电影"},
+            {"name": "日剧", "path": "剧集/日剧", "default": True},
+        ],
+    }
+    config = normalize_config(config)
+    update_config(config, str(path))
+    assert load_config(str(path))["manual_processing"] == config["manual_processing"]
+    config["manual_processing"]["directories"][0]["path"] = "../别的目录"
+    with pytest.raises(ValueError, match="根目录下的相对路径"):
+        normalize_config(config)
 
 
 @pytest.mark.parametrize("method,path,body", [
