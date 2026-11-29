@@ -160,6 +160,7 @@ DEFAULT_CONFIG = {
     },
     "telegram_cloud": {
         "enabled": False,
+        "display_name": "",
         "bot_token": "",
         "chat_id": "",
         "thread_id": "",

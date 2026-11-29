@@ -690,9 +690,7 @@ def cloud_link_config(config, destination=None):
             upload["channel_chat_id"] = destination
         cloud = legacy_cloud_config(upload)
     settings = link_config(cloud)
-    if not enabled(settings, "links"):
-        return {}
-    return dict(settings, display_name=config.get("display_name", ""))
+    return settings if enabled(settings, "links") else {}
 
 
 def notify_channel(config, text, scope, destination=None):

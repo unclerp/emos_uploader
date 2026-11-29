@@ -120,7 +120,7 @@ def normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
         if section not in result:
             continue
         telegram = result[section]
-        if section == "telegram" and "display_name" in telegram:
+        if section != "telegram_seek" and "display_name" in telegram:
             name = " ".join(str(telegram["display_name"] or "").split())
             if len(name) > 40:
                 raise ValueError("Telegram 机器显示名最多 40 个字符")

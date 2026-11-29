@@ -86,17 +86,29 @@ def test_machine_display_name_does_not_change_delivery_identity(env):
     assert updated["text"] == "✅ 本轮全部完成"
 
 
-def test_cloud_delivery_inherits_machine_name_from_upload_config(env):
-    cloud = dict(CFG, enabled=True, notify_links=True, notify_recycle=True)
-    upload = dict(CFG, display_name="ovh-de-48t", _cloud=cloud)
+@pytest.mark.parametrize("cloud_name", ["网盘节点", "", None])
+def test_cloud_delivery_uses_only_its_own_machine_name(env, cloud_name):
+    upload = dict(CFG, display_name="上传节点", channel_chat_id="@cloud_channel")
+    settings = {"telegram": upload}
+    if cloud_name is not None:
+        cloud = dict(
+            CFG,
+            display_name=cloud_name,
+            enabled=True,
+            notify_links=True,
+            notify_recycle=True,
+        )
+        settings["telegram_cloud"] = cloud
+        upload["_cloud"] = cloud
     assert tg.notify_channel(upload, "网盘链接", "123")
-    cleaner = RecycleCleaner({"telegram": upload, "telegram_cloud": cloud})
+    cleaner = RecycleCleaner(settings)
     assert env.d.submit(
         cleaner.telegram_config, "recycle:1", "清理结果", event="recycle"
     )
+    prefix = f"[{cloud_name}] " if cloud_name else ""
     assert {row["text"] for row in rows()} == {
-        "[ovh-de-48t] 网盘链接",
-        "[ovh-de-48t] 清理结果",
+        prefix + "网盘链接",
+        prefix + "清理结果",
     }
 
 

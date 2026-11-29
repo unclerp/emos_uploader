@@ -896,9 +896,10 @@ function renderConfigField(section, key, value) {
     if (['telegram', 'telegram_cloud', 'telegram_seek'].includes(section)) {
         label = telegramLabels[key] || key;
         help = telegramHelp[key];
-        if (section === 'telegram' && key === 'display_name') {
+        if (section !== 'telegram_seek' && key === 'display_name') {
             label = '机器显示名';
-            help = '填写后会在上传和网盘通知的标题前显示，例如 hd-ca。留空沿用原文案。最多 40 个字符。';
+            const notification = section === 'telegram_cloud' ? '网盘' : '上传';
+            help = `填写后在${notification}通知标题前显示，例如 hd-ca。留空沿用原文案。最多 40 个字符。`;
         }
         if (section === 'telegram_cloud' && key === 'enabled') {
             help = '保存任何网盘通知设置后，本区独立生效。初始值沿用原 Telegram 设置。';

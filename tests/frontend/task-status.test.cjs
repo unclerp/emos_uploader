@@ -205,6 +205,41 @@ test('Telegram 机器显示名显示在上传通知设置，可留空', () => {
     assert.match(field, /留空沿用原文案/);
 });
 
+test('网盘通知页可查看和保存独立的 Telegram 机器显示名', async () => {
+    const p = page([]);
+    const fields = p.run(`
+        state.config = {
+            telegram: {display_name: 'hd-ca'},
+            telegram_cloud: {enabled: true, display_name: '网盘节点'},
+            telegram_seek: {enabled: false},
+        };
+        document.querySelectorAll = () => [];
+        el.configEditor = {};
+        _configCurrentSection = 'telegram_cloud';
+        renderIniConfigEditor(_configCurrentSection);
+        el.configEditor.innerHTML;
+    `);
+    assert.match(fields, /name="telegram_cloud.display_name" value="网盘节点"/);
+    assert.match(fields, /在网盘通知标题前显示/);
+    assert.doesNotMatch(fields, /name="telegram.display_name"/);
+    assert.equal(p.run("configEntries('telegram_seek').some(([key]) => key === 'display_name')"), false);
+
+    await p.run(`
+        const writes = [];
+        saveConfigToApi = async (section, data) => { writes.push({section, data}); return {}; };
+        loadConfig = async () => {};
+        showConfigApplication = () => {};
+        el.configEditor.querySelectorAll = () => [
+            {name: 'telegram_cloud.display_name', value: 'ovh-de-48t'},
+            {name: 'telegram_cloud.enabled', type: 'checkbox', checked: true},
+        ];
+        saveConfig();
+    `);
+    assert.deepEqual(JSON.parse(p.run('JSON.stringify(writes)')), [
+        {section: 'telegram_cloud', data: {display_name: 'ovh-de-48t'}},
+    ]);
+});
+
 test('手动规则切换编辑模式后，填法说明仍关联当前字段', () => {
     const p = page([]);
     const list = p.run(`
