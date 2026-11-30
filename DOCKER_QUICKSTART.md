@@ -17,7 +17,7 @@ mkdir -p data logs strm
 # /path/to/media -> 你的媒体库目录
 
 # 4. 启动服务
-docker compose up -d
+python3 compose-up.py
 
 # 5. 查看日志获取管理员密码
 docker compose logs | grep "管理员密码"
@@ -44,7 +44,7 @@ docker compose logs | grep "管理员密码"
 ### 1. 完整模式（Web + 文件监控）
 
 ```bash
-docker compose up -d
+python3 compose-up.py
 ```
 
 自动监控下载目录，完成后刮削上传，并提供 Web 管理界面。
@@ -52,7 +52,7 @@ docker compose up -d
 ### 2. 仅 Web 模式（不监控文件）
 
 ```bash
-docker compose --profile web-only up -d video-organizer-web-only
+python3 compose-up.py --profile web-only -- video-organizer-web-only
 ```
 
 只启动 Web 管理界面，通过 Web 手动处理文件或管理配置。
@@ -60,7 +60,7 @@ docker compose --profile web-only up -d video-organizer-web-only
 ### 3. 开发模式（代码热重载）
 
 ```bash
-docker compose --profile dev up -d video-organizer-dev
+python3 compose-up.py --profile dev -- video-organizer-dev
 ```
 
 代码修改后自动重启，适合开发调试。
@@ -91,8 +91,7 @@ docker compose down
 
 # 更新镜像
 git pull
-docker compose build
-docker compose up -d
+python3 compose-up.py -- --build
 
 # 进入容器
 docker exec -it video-organizer sh

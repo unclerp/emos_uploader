@@ -31,6 +31,8 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1
+      - VIDEO_ORGANIZER_COMPOSE_SERVICE=video-organizer
+      - VIDEO_ORGANIZER_COMPOSE_MOUNTS=${VIDEO_ORGANIZER_COMPOSE_MOUNTS:-}
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/api/health"]
       interval: 30s
@@ -56,6 +58,8 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1
+      - VIDEO_ORGANIZER_COMPOSE_SERVICE=video-organizer-web-only
+      - VIDEO_ORGANIZER_COMPOSE_MOUNTS=${VIDEO_ORGANIZER_COMPOSE_MOUNTS:-}
     command: ["python", "run_organizer.py", "--web-only", "--web-host", "0.0.0.0", "--web-port", "8080"]
     profiles:
       - web-only
@@ -83,6 +87,8 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1
+      - VIDEO_ORGANIZER_COMPOSE_SERVICE=video-organizer-dev
+      - VIDEO_ORGANIZER_COMPOSE_MOUNTS=${VIDEO_ORGANIZER_COMPOSE_MOUNTS:-}
       - LOG_LEVEL=DEBUG
     command: ["python", "run_organizer.py", "--web", "--web-host", "0.0.0.0", "--web-port", "8080"]
     profiles:

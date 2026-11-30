@@ -5,12 +5,14 @@
 """
 
 import asyncio
+import json
 import logging
+import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import List, Optional, Literal, Union
+from typing import List, Optional, Literal, Set, Union
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, root_validator
@@ -579,8 +581,10 @@ async def validate_scrape(request: ValidateRequest):
             raise HTTPException(status_code=500, detail=f"验证刮削失败: {e}")
 
 
-def mounted_data_directories(mountinfo: str) -> List[str]:
-    """从容器的挂载表提取媒体目录，只返回容器端路径。"""
+def mounted_data_directories(
+    mountinfo: str, declared_mounts: Optional[Set[str]] = None
+) -> List[str]:
+    """从容器挂载表提取实际可用的媒体根目录。"""
     internal = tuple(Path(path) for path in (
         "/dev", "/proc", "/sys", "/etc", "/run",
         "/app/config.ini", "/app/data", "/app/logs", "/app/src", "/app/strm",
@@ -597,14 +601,40 @@ def mounted_data_directories(mountinfo: str) -> List[str]:
         path = Path(decoded)
         if path in (Path("/"), Path("/app")) or not path.is_absolute():
             continue
+        if declared_mounts is not None and path.as_posix() not in declared_mounts:
+            continue
         if any(path == reserved or reserved in path.parents for reserved in internal):
             continue
         try:
             if path.is_dir():
-                directories.add(path.as_posix())
+                directories.add(path)
         except OSError:
             continue
-    return sorted(directories, key=lambda path: (path != "/input", path))
+    if declared_mounts is None:
+        # 普通 Docker 启动时，挂载表无法区分显式配置与随父目录继承的子挂载。
+        directories = {
+            path for path in directories if directories.isdisjoint(path.parents)
+        }
+    return sorted(
+        (path.as_posix() for path in directories),
+        key=lambda path: (path != "/input", path),
+    )
+
+
+def _declared_media_mounts() -> Optional[Set[str]]:
+    service = os.environ.get("VIDEO_ORGANIZER_COMPOSE_SERVICE")
+    inventory = os.environ.get("VIDEO_ORGANIZER_COMPOSE_MOUNTS")
+    if not service or not inventory:
+        return None
+    try:
+        services = json.loads(inventory)
+    except ValueError:
+        logger.warning("无法读取 Compose 媒体挂载清单")
+        return None
+    targets = services.get(service) if isinstance(services, dict) else None
+    if not isinstance(targets, list) or not all(isinstance(path, str) for path in targets):
+        return None
+    return {Path(path).as_posix() for path in targets}
 
 
 @router.get("/mounts")
@@ -614,9 +644,11 @@ def get_manual_mounts():
     try:
         docker = Path("/.dockerenv").is_file()
         if docker:
-            return {"docker": True, "paths": mounted_data_directories(
-                Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
-            )}
+            mountinfo = Path("/proc/self/mountinfo").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            paths = mounted_data_directories(mountinfo, _declared_media_mounts())
+            return {"docker": True, "paths": paths}
     except OSError:
         logger.debug("无法读取手动处理目录挂载表", exc_info=True)
     return {"docker": docker, "paths": []}

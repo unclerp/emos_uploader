@@ -66,6 +66,7 @@ def test_manual_mounts_only_return_directory_mount_targets(monkeypatch):
         "19 1 0:1 / / rw - overlay overlay rw",
         "20 19 0:6 / /dev rw - tmpfs tmpfs rw",
         "21 19 8:1 /host/ready /input ro - ext4 /dev/sda1 rw",
+        "29 21 8:2 / /input/storage ro - xfs /dev/sdb1 rw",
         r"22 19 8:1 /host/library /archive\040media rw shared:1 - ext4 /dev/sda1 rw",
         "23 19 8:1 /host/state /app/data rw - ext4 /dev/sda1 rw",
         "24 19 8:1 /host/logs /app/logs rw - ext4 /dev/sda1 rw",
@@ -75,12 +76,28 @@ def test_manual_mounts_only_return_directory_mount_targets(monkeypatch):
         "28 19 8:1 /host/ready /input ro - ext4 /dev/sda1 rw",
     ])
     assert mounted_data_directories(mountinfo) == ["/input", "/app/media", "/archive media"]
+    assert mounted_data_directories(mountinfo, {"/input", "/archive media"}) == [
+        "/input", "/archive media",
+    ]
+    assert mounted_data_directories(mountinfo, {"/input", "/input/storage"}) == [
+        "/input", "/input/storage",
+    ]
 
 
 def test_docker_mount_inventory_stays_authoritative_when_empty(monkeypatch):
     monkeypatch.setattr(Path, "is_file", lambda path: str(path) == "/.dockerenv")
-    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: "")
+    monkeypatch.setattr(Path, "is_dir", lambda path: True)
+    monkeypatch.setattr(
+        Path, "read_text", lambda *args, **kwargs: "21 19 8:1 /host/ready /input ro - ext4 /dev/sda1 rw"
+    )
+    monkeypatch.setenv("VIDEO_ORGANIZER_COMPOSE_SERVICE", "video-organizer")
+    monkeypatch.setenv(
+        "VIDEO_ORGANIZER_COMPOSE_MOUNTS",
+        '{"video-organizer": [], "video-organizer-dev": ["/input"]}',
+    )
     assert get_manual_mounts() == {"docker": True, "paths": []}
+    monkeypatch.setenv("VIDEO_ORGANIZER_COMPOSE_SERVICE", "video-organizer-dev")
+    assert get_manual_mounts() == {"docker": True, "paths": ["/input"]}
 
 
 @pytest.mark.parametrize("method,path,body", [

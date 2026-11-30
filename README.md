@@ -39,7 +39,7 @@ cd auto_rename
 mkdir -p data logs strm
 
 # 编辑 docker-compose.yml 修改挂载路径后启动
-docker compose up -d
+python3 compose-up.py
 
 # 查看日志获取管理员密码
 docker compose logs | grep "管理员密码"
@@ -267,7 +267,7 @@ python package.py
 ### Docker
 
 ```bash
-docker compose up -d
+python3 compose-up.py
 ```
 
 详细文档：[DOCKER.md](DOCKER.md)

@@ -17,7 +17,7 @@ mkdir -p data logs strm
 # - /path/to/media:/media           （你的媒体库目录）
 
 # 启动服务（Web + 文件监控）
-docker compose up -d
+python3 compose-up.py
 
 # 查看日志
 docker compose logs -f
@@ -27,17 +27,27 @@ docker compose logs -f
 # 首次启动会在日志中显示随机管理员密码
 ```
 
+`compose-up.py` 从最终生效的 Compose 配置读取各服务显式声明的挂载目标。手动处理只把其中实际挂载的媒体目录显示为根目录。修改挂载后，再运行同一条启动命令即可同步根目录。
+
+显式指定覆盖文件时，把 Compose 选项放在 `--` 前，把 `up` 的选项和服务名放在后面：
+
+```bash
+python3 compose-up.py -f docker-compose.yml -f docker-compose.override.yml -- --build video-organizer
+```
+
+直接用 Docker 启动时，手动处理根据容器挂载表显示最外层的数据目录。需要把单独声明的嵌套挂载也显示为根目录时，使用上述 Compose 启动命令。
+
 ### 2. 仅启动 Web 管理界面（不监控文件）
 
 ```bash
-docker compose --profile web-only up -d video-organizer-web-only
+python3 compose-up.py --profile web-only -- video-organizer-web-only
 ```
 
 ### 3. 开发模式（源码挂载，改完 restart 即生效）
 
 ```bash
 # 首次：构建镜像 + 启动（镜像里的源码会被 ./src 挂载覆盖）
-docker compose --profile dev up -d video-organizer-dev --build
+python3 compose-up.py --profile dev -- --build video-organizer-dev
 # 之后改代码只需重启进程，不用 build
 docker compose restart video-organizer-dev
 ```
