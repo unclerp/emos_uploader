@@ -47,7 +47,6 @@ class FileSystemMonitor:
         self._runtime_manager = None
         self.processed_files = set()  # 存储已处理文件的集合，避免重复处理
         self._processing_lock = threading.Lock()  # 线程锁，保护文件处理逻辑
-        self._retry_files = set()  # 需要重试的文件
         self._pending_files = set()  # 待处理的文件
 
         if supported_extensions is None:
@@ -1030,8 +1029,8 @@ class FileSystemMonitor:
         """
         重试队列处理循环，定期检查需要重试的文件
         """
-        logger.info("重试队列处理循环已启动")
-        retry_interval = 60  # 每60秒检查一次重试队列
+        logger.info("文件就绪检查循环已启动")
+        retry_interval = 60  # 每60秒检查尚未写入完成的文件
 
         while not self.stop_event.is_set():
             try:
@@ -1063,47 +1062,13 @@ class FileSystemMonitor:
                         except Exception as e:
                             logger.error(f"重试处理文件失败: {file_path}, 错误: {e}")
 
-                # 处理 retry 文件（API请求失败等情况）
-                if self._retry_files:
-                    retry_files = list(self._retry_files)
-                    for file_path in retry_files:
-                        if getattr(
-                            self.event_handler._file_downloader_map.get(file_path),
-                            "requires_native_readiness", False
-                        ) is True:
-                            continue
-                        try:
-                            if not os.path.exists(file_path):
-                                logger.debug(f"重试: 文件不存在，从队列移除: {file_path}")
-                                self._retry_files.discard(file_path)
-                                continue
-
-                            # 检查文件是否已经在处理中或已上传
-                            if file_path in self.event_handler._uploading_files or \
-                               file_path in self.event_handler._uploaded_files:
-                                self._retry_files.discard(file_path)
-                                continue
-
-                            logger.info(f"重试处理失败文件: {file_path}")
-                            self._retry_files.discard(file_path)
-                            # 从失败列表中移除后重新处理
-                            if file_path in self.event_handler._failed_files:
-                                del self.event_handler._failed_files[file_path]
-                            # 在新线程中处理
-                            threading.Thread(
-                                target=self.event_handler._process_file,
-                                args=(file_path,)
-                            ).start()
-                        except Exception as e:
-                            logger.error(f"重试处理文件失败: {file_path}, 错误: {e}")
-
             except Exception as e:
                 logger.error(f"重试队列处理循环发生错误: {e}")
 
             # 等待指定的重试间隔
             self.stop_event.wait(retry_interval)
 
-        logger.info("重试队列处理循环已停止")
+        logger.info("文件就绪检查循环已停止")
 
     def _directory_monitor_loop(self):
         """

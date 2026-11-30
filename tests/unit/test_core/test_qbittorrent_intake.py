@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from video_organizer.core.retry_policy import RetryDecision
 from video_organizer.core.downloader.qbittorrent_monitor import QBittorrentMonitor
 from video_organizer.core.file_handler.handler import VideoFileHandler
 from video_organizer.core.monitor.monitor import FileSystemMonitor
@@ -64,7 +65,7 @@ def handler():
     h._queued_files, h._processing_files, h._uploading_files = set(), set(), set()
     h._uploaded_files, h._failed_files, h._file_downloader_map = set(), {}, {}
     h._upload_queue, h._use_queue = Queue(), True
-    h._parent_monitor = SimpleNamespace(_pending_files=set(), _retry_files=set())
+    h._parent_monitor = SimpleNamespace(_pending_files=set())
     h._runtime_manager = None
     h.upload_targets = ["emos"]
     h.logger = logging.getLogger(__name__)
@@ -329,9 +330,9 @@ def test_changed_file_at_same_path_is_new_task(db, qb, handler):
     assert handler._upload_queue.get_nowait()[2] != first
 
 
-def test_restart_interrupted_task_resumes_only_when_ready(db, qb, handler):
+def test_restart_queued_task_resumes_only_when_ready(db, qb, handler):
     path = bind(qb, handler)
-    task = prepare_task(path, ["emos"], status="uploading")
+    task = prepare_task(path, ["emos"], status="queued", queue_source="qb")
     with session.get_session_local()() as conn:
         recover_interrupted(conn)
     qb.torrent["state"] = "moving"
@@ -359,17 +360,17 @@ def test_transient_failure_obeys_retry_interval_and_state(db, qb, handler):
         path,
         "failed",
         task_id=task,
+        retry=RetryDecision(transient=True),
         error_message="超时",
         end_time=datetime.now() - timedelta(seconds=61),
     )
-    handler._parent_monitor._retry_files.add(path)
     qb.torrent["state"] = "checkingResumeData"
     qb._poll_once()
     assert handler._upload_queue.empty()
     qb.torrent["state"] = "stalledUP"
     qb._poll_once()
     assert handler._upload_queue.get_nowait()[2] == task
-    assert path not in handler._parent_monitor._retry_files
+    assert get_file_task(path, ["emos"])["retry_count"] == 1
 
 
 def test_failed_login_does_not_disable_monitor(monkeypatch):
@@ -389,18 +390,17 @@ def test_persistent_retry_survives_lost_memory_and_respects_delay(db, qb, handle
         path,
         "failed",
         task_id=task,
-        auto_retry=True,
+        retry=RetryDecision(transient=True),
         error_message="上传超时",
         end_time=datetime.now(),
     )
-    assert not handler._parent_monitor._retry_files
     qb._poll_once()
     assert handler._upload_queue.empty()
     operations.record_task(
         path,
         "failed",
         task_id=task,
-        auto_retry=True,
+        retry=RetryDecision(transient=True),
         error_message="上传超时",
         end_time=datetime.now() - timedelta(seconds=61),
     )
@@ -489,7 +489,7 @@ def test_success_clears_persistent_automatic_retry(db, qb, handler):
         path,
         "failed",
         task_id=task,
-        auto_retry=True,
+        retry=RetryDecision(transient=True),
         error_message="超时",
         end_time=datetime.now() - timedelta(seconds=61),
     )

@@ -12,10 +12,29 @@ import datetime
 import hashlib
 import html
 
+from ..core.retry_policy import UploadFailure
 from ..database.task_tracking import TaskCancelled
 from ..notifications.telegram import notified_upload, notify_progress
 
 _logger = logging.getLogger(__name__)
+
+
+def emos_lookup_headers(token):
+    return {
+        "accept": "*/*",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "authorization": f"Bearer {token}",
+        "origin": "https://emos.prlo.de",
+        "priority": "u=1, i",
+        "referer": "https://emos.prlo.de/",
+        "sec-ch-ua": '"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "cross-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    }
 
 
 def _report_upload_progress(
@@ -78,7 +97,8 @@ class RobustEmosVideoUploader:
         cache_expire_hours=24,
         max_workers=3,
     ):
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
+        self.upload_failure = None
         self.session = self._create_robust_session()
         self.headers = {
             # "accept": "*/*",
@@ -237,6 +257,8 @@ class RobustEmosVideoUploader:
         # 挂载适配器
         session.mount("http://", adapter)
         session.mount("https://", adapter)
+        # Keep EMOS API retries at the task level. Storage transfers have their own limits.
+        session.mount(f"{self.base_url}/api/", HTTPAdapter(max_retries=0))
 
         return session
 
@@ -394,108 +416,65 @@ class RobustEmosVideoUploader:
         if not managed:
             return get_dispatcher().submit(config, scope, message_text, event="skipped")
 
+    def _media_list(self, video_list_id, video_season_id, video_episode_id):
+        params = {
+            key: str(value)
+            for key, value in (
+                ("video_list_id", video_list_id),
+                ("video_season_id", video_season_id),
+                ("video_episode_id", video_episode_id),
+            )
+            if value is not None
+        }
+        if not params:
+            return []
+        self._check_cancel()
+        response = self.session.get(
+            f"{self.base_url}/api/video/media/list",
+            headers=self.headers, params=params, timeout=20,
+        )
+        response.raise_for_status()
+        media_list = response.json()
+        if not isinstance(media_list, list):
+            raise UploadFailure("EMOS 资源列表响应格式异常")
+        return [
+            media for media in media_list
+            if isinstance(media, dict)
+            and str(media.get("media_status") or "").lower() in ("complete", "completed")
+        ]
+
     def check_existing_media(
-        self,
-        file_path: Union[str, Path],
-        video_list_id: Optional[Union[int, str]] = None,
-        video_season_id: Optional[Union[int, str]] = None,
-        video_episode_id: Optional[Union[int, str]] = None,
-        max_retries: int = 3,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        按场景1检查 Emos 平台是否已存在相同大小（字节数）且已完成的媒体资源。
-
-        Args:
-            file_path: 本地视频文件路径
-            video_list_id: 视频/电影主体 ID (video_list_id)
-            video_season_id: 季 ID (video_season_id)
-            video_episode_id: 集 ID (video_episode_id)
-            max_retries: 最大重试次数
-
-        Returns:
-            若检测到重复资源返回匹配的 media 字典，否则返回 None
-        """
+        self, file_path, video_list_id=None, video_season_id=None, video_episode_id=None
+    ):
+        """按字节数查找已完成的重复资源。"""
         file_path = Path(file_path)
         if not file_path.exists():
             return None
-
-        local_file_size = file_path.stat().st_size
-        url = f"{self.base_url}/api/video/media/list"
-        params: Dict[str, Any] = {}
-        if video_list_id is not None:
-            params["video_list_id"] = str(video_list_id)
-        if video_season_id is not None:
-            params["video_season_id"] = str(video_season_id)
-        if video_episode_id is not None:
-            params["video_episode_id"] = str(video_episode_id)
-
-        if not params:
-            print("⚠ 检查重复资源缺少 ID 参数，跳过排重检查")
-            return None
-
-        for attempt in range(max_retries):
-            self._check_cancel()
+        size = file_path.stat().st_size
+        for media in self._media_list(video_list_id, video_season_id, video_episode_id):
             try:
-                response = self.session.get(
-                    url, headers=self.headers, params=params, timeout=20
-                )
-                if response.status_code == 200:
-                    media_list = response.json()
-                    if isinstance(media_list, list):
-                        for media in media_list:
-                            if not isinstance(media, dict):
-                                continue
-                            # 场景1：比较文件精确字节数（兼容字符串和整型），且要求状态为完成 (complete)
-                            raw_size = media.get("media_file_size")
-                            try:
-                                media_size = int(raw_size) if raw_size is not None else None
-                            except (ValueError, TypeError):
-                                media_size = None
-
-                            media_status = str(media.get("media_status") or "").strip().lower()
-                            if media_status in ("complete", "completed") and media_size == local_file_size:
-                                return media
-                    return None
-                else:
-                    print(f"检查 Emos 已有资源响应非200: {response.status_code}")
-                    if attempt < max_retries - 1:
-                        time.sleep(attempt + 1)
-            except Exception as e:
-                print(f"检查 Emos 已有资源异常 (尝试 {attempt + 1}/{max_retries}): {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(attempt + 1)
-
+                if int(media.get("media_file_size")) == size:
+                    return media
+            except (TypeError, ValueError):
+                continue
         return None
 
-    def step1_init_video(self, item_type, item_id, max_retries=3):
-        """步骤1：初始化视频信息"""
-        url = f"{self.base_url}/api/upload/video/base"
-        params = {"item_type": item_type, "item_id": item_id}
+    def step1_init_video(self, item_type, item_id):
+        """读取上传所需的视频信息。"""
+        self._check_cancel()
+        response = self.session.get(
+            f"{self.base_url}/api/upload/video/base",
+            headers=self.headers, params={"item_type": item_type, "item_id": item_id},
+            timeout=30,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("success") is False or result.get("error"):
+            raise UploadFailure("EMOS 视频初始化失败")
+        print(f"步骤1完成 - 视频标题: {result.get('title', '未知')}")
+        return result
 
-        for attempt in range(max_retries):
-            self._check_cancel()
-            try:
-                response = self.session.get(
-                    url, headers=self.headers, params=params, timeout=30
-                )
-                response.raise_for_status()
-
-                result = response.json()
-                print(f"步骤1完成 - 视频标题: {result.get('title', '未知')}")
-                return result
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    wait_time = attempt + 1
-                    print(
-                        f"步骤1失败 (尝试 {attempt + 1}/{max_retries}): {str(e)[:100]}"
-                    )
-                    print(f"等待 {wait_time} 秒后重试...")
-                    time.sleep(wait_time)
-                else:
-                    print(f"步骤1失败，已达到最大重试次数: {e}")
-                    raise
-
-    def step2_get_upload_token(self, file_path, file_storage="default", max_retries=3):
+    def step2_get_upload_token(self, file_path, file_storage="default"):
         """步骤2：获取上传凭证"""
         url = f"{self.base_url}/api/upload/getUploadToken"
 
@@ -525,46 +504,25 @@ class RobustEmosVideoUploader:
         headers = self.headers.copy()
         headers["content-type"] = "application/json"
 
-        for attempt in range(max_retries):
-            self._check_cancel()
+        self._check_cancel()
+        response = self.session.post(
+            url, headers=headers, data=json.dumps(data), timeout=30
+        )
+        if response.status_code == 422:
             try:
-                response = self.session.post(
-                    url, headers=headers, data=json.dumps(data), timeout=30
-                )
+                error_result = response.json()
+            except ValueError:
+                error_result = None
+            if isinstance(error_result, dict) and error_result.get("message") == "此资源您之前上传过":
+                return error_result
 
-                # 特殊处理 422 错误: 如果是"此资源您之前上传过"，则视为成功
-                if response.status_code != 200:
-                    try:
-                        error_result = response.json()
-                        print(
-                            f"API响应非200: {response.status_code}, 内容: {error_result}"
-                        )
-                        if (
-                            response.status_code == 422
-                            and error_result.get("message") == "此资源您之前上传过"
-                        ):
-                            print(f"步骤2特殊处理 - 资源已存在，视为成功")
-                            return error_result
-                    except:
-                        pass
-
-                response.raise_for_status()
-
-                result = response.json()
-                upload_type = result.get("type", "onedrive")
-                print(f"步骤2完成 - 存储类型: {upload_type}, 文件ID: {result.get('file_id')}")
-                return result
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    wait_time = attempt + 1
-                    print(
-                        f"步骤2失败 (尝试 {attempt + 1}/{max_retries}): {str(e)[:100]}"
-                    )
-                    print(f"等待 {wait_time} 秒后重试...")
-                    time.sleep(wait_time)
-                else:
-                    print(f"步骤2失败，已达到最大重试次数: {e}")
-                    raise
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or not (
+            result.get("file_id") or result.get("message") == "此资源您之前上传过"
+        ):
+            raise UploadFailure("EMOS 上传凭证响应缺少文件 ID")
+        return result
 
     # ─── 各存储类型上传实现 ─────────────────────────────────────────
 
@@ -1509,36 +1467,48 @@ class RobustEmosVideoUploader:
         upload_data["data"] = {"presigns": presigns}
         return self._step3_multipart(file_path, upload_data, file_size, presigns, cache_key, resume_from_cache)
 
-    def step4_confirm_upload(self, file_id, item_type, item_id, max_retries=3):
-        """步骤4：确认上传完成"""
-        url = f"{self.base_url}/api/upload/video/save"
-
-        data = {"file_id": file_id, "item_type": item_type, "item_id": item_id}
-
+    def step4_confirm_upload(self, file_id, item_type, item_id):
+        """只提交一次上传确认。确认异常由调用者查询远端结果。"""
         headers = self.headers.copy()
         headers["content-type"] = "application/json"
+        response = self.session.post(
+            f"{self.base_url}/api/upload/video/save",
+            headers=headers,
+            data=json.dumps({"file_id": file_id, "item_type": item_type, "item_id": item_id}),
+            timeout=30,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or not result.get("media_id"):
+            raise UploadFailure("EMOS 上传确认响应缺少媒体 ID")
+        return result
 
-        for attempt in range(max_retries):
+    def _confirm_or_check(self, file_id, item_type, item_id, media_ids):
+        try:
+            return self.step4_confirm_upload(file_id, item_type, item_id)
+        except TaskCancelled:
+            raise
+        except Exception as error:
+            failure = UploadFailure.from_request(error, service="EMOS")
+            if failure.retry.pause_emos:
+                raise failure from error
             try:
-                response = self.session.post(
-                    url, headers=headers, data=json.dumps(data), timeout=30
-                )
-                response.raise_for_status()
-
-                result = response.json()
-                print(f"步骤4完成 - 媒体id: {result.get('media_id')}")
-                return result
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    wait_time = attempt + 1
-                    print(
-                        f"步骤4失败 (尝试 {attempt + 1}/{max_retries}): {str(e)[:100]}"
-                    )
-                    print(f"等待 {wait_time} 秒后重试...")
-                    time.sleep(wait_time)
-                else:
-                    print(f"步骤4失败，已达到最大重试次数: {e}")
-                    raise
+                for media in self._media_list(*media_ids):
+                    remote_file = media.get("media_file_id") or media.get("file_id")
+                    if remote_file is not None and str(remote_file) == str(file_id) and media.get("media_id"):
+                        return media
+            except TaskCancelled:
+                raise
+            except requests.RequestException as exc:
+                check_failure = UploadFailure.from_request(exc, service="EMOS")
+                if check_failure.retry.pause_emos:
+                    raise UploadFailure(
+                        f"EMOS 上传确认结果未知。{check_failure}", check_failure.retry
+                    ) from error
+            except (ValueError, UploadFailure):
+                pass
+            raise UploadFailure("EMOS 上传确认结果未知，请检查远端后再手动重试") from error
 
     @notified_upload("Emos")
     def upload_video(
@@ -1554,6 +1524,7 @@ class RobustEmosVideoUploader:
         skip_existing_media=False,
     ):
         """完整的上传流程（支持断点续传与已有资源排重）"""
+        self.upload_failure = None
         self._check_cancel()
         file_path_obj = Path(file_path)
         file_size = file_path_obj.stat().st_size
@@ -1599,7 +1570,12 @@ class RobustEmosVideoUploader:
             except TaskCancelled:
                 raise
             except Exception as e:
-                print(f"排重检查异常，继续执行上传: {e}")
+                self.upload_failure = (
+                    UploadFailure.from_request(e, service="EMOS")
+                    if isinstance(e, requests.RequestException)
+                    else UploadFailure(f"EMOS 排重查询失败：{e}")
+                )
+                return None
 
         # 报告上传开始
         _report_upload_progress(
@@ -1718,7 +1694,9 @@ class RobustEmosVideoUploader:
             # 确认上架请求与取消互斥，避免已发布却被标记成取消。
             if begin := getattr(self, "begin_confirmation", None):
                 begin()
-            step4_result = self.step4_confirm_upload(file_id, item_type, item_id)
+            step4_result = self._confirm_or_check(
+                file_id, item_type, item_id, (video_list_id, video_season_id, video_episode_id)
+            )
 
             print(f"\n=== 上传完成 ===")
             print(f"视频标题: {step1_result.get('title')}")
@@ -1745,7 +1723,13 @@ class RobustEmosVideoUploader:
         except TaskCancelled:
             raise
         except Exception as e:
-            print(f"上传失败: {e}")
+            if isinstance(e, UploadFailure):
+                self.upload_failure = e
+            elif isinstance(e, requests.RequestException):
+                self.upload_failure = UploadFailure.from_request(e, service="EMOS")
+            else:
+                self.upload_failure = UploadFailure(f"EMOS 上传失败：{e}")
+            print(f"上传失败: {self.upload_failure}")
 
             # 报告上传失败
             _report_upload_progress(

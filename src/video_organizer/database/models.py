@@ -140,6 +140,17 @@ class UploadTask(Base):
     cleared: Mapped[bool] = mapped_column(Boolean, default=False)
     tmdb_override: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     auto_retry: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    next_retry_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
+    queue_source: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+
+
+class UploadPause(Base):
+    __tablename__ = "upload_pause"
+
+    target: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    probe_query: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
 class UploadAttempt(Base):

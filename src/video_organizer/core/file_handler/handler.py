@@ -7,13 +7,15 @@ import subprocess
 import requests
 import threading
 import logging
+from dataclasses import replace
 from datetime import datetime
 from queue import Queue, Empty
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 # 导入项目内部的上传工具
-from ...upload.emos_uploader import RobustEmosVideoUploader
+from ...upload.emos_uploader import RobustEmosVideoUploader, emos_lookup_headers
 
 from ..renamer import VideoRenamer
 from ..renamer.path_builder import resolve_season_episode
@@ -21,6 +23,7 @@ from ..tmdb_client import TMDBClient
 from ..subtitle_handler import SubtitleHandler, is_hls_segment_subtitle
 from ..hash_washer import HashWasher
 from ..downloader import decode_file_path
+from ..retry_policy import UploadFailure
 from ...utils.logging_utils import (
     get_logger,
     log_success,
@@ -33,9 +36,13 @@ from ...utils.logging_utils import (
 from ...database.operations import record_task
 from ...database.task_tracking import (
     TaskCancelled,
+    TaskNotReady,
     cancel_task,
     check_cancellation,
+    fail_waiting_task,
+    get_emos_pause,
     get_file_task,
+    list_ready_local_tasks,
     prepare_task,
     set_task_status,
 )
@@ -762,11 +769,8 @@ class VideoFileHandler:
                             if self._runtime_manager
                             else getattr(self, "telegram_config", {})
                         ),
-                        auto_retry=True,
                         end_time=datetime.now(),
                     )
-                    if self._parent_monitor:
-                        self._parent_monitor._retry_files.add(file_path)
                 finally:
                     clear_file_id()
                     # 持锁释放占位，避免同一路径重新入队时被旧任务误清理。
@@ -780,9 +784,20 @@ class VideoFileHandler:
                     gc.collect()
 
             except Empty:
+                if worker_id == 1:
+                    try:
+                        self._dispatch_waiting_tasks()
+                    except Exception:
+                        self.logger.exception("检查待重试任务失败")
                 continue
             except Exception as e:
                 self.logger.error(f"工作线程 #{worker_id} 发生未捕获异常: {e}")
+
+    def _dispatch_waiting_tasks(self):
+        for task_id, file_path in list_ready_local_tasks():
+            self.force_process_file(
+                file_path, tracking_task_id=task_id, admission="scheduled"
+            )
 
     def _upload_file_from_queue(self, file_path, matched_item_type, matched_item_id):
         """
@@ -938,30 +953,20 @@ class VideoFileHandler:
                 if getattr(downloader, "post_upload", None):
                     downloader.post_upload.bind(file_path, task["id"])
                 return True
-            if task and task["status"] == "failed":
-                interrupted = task["error"] == "服务重启，前次处理未完成，请重试"
-                retry = task["auto_retry"] or (
-                    self._parent_monitor
-                    and file_path in self._parent_monitor._retry_files
-                )
-                if not interrupted and not retry:
-                    # 识别不匹配等错误继续留给手动处理，不能每轮重跑。
-                    return False
-                if (
-                    retry
-                    and not interrupted
-                    and task["updated_at"]
-                    and (datetime.now() - task["updated_at"]).total_seconds() < 60
-                ):
-                    return False
             if not self._use_queue:
                 raise RuntimeError("qB 自动监控需要启用上传队列")
-            task_id = prepare_task(
-                file_path,
-                self.upload_targets,
-                status="queued",
-                telegram_config=getattr(self, "telegram_config", {}),
-            )
+            try:
+                task_id = prepare_task(
+                    file_path,
+                    self.upload_targets,
+                    status="queued",
+                    allow_cancelled=False,
+                    admission="qb",
+                    queue_source="qb",
+                    telegram_config=getattr(self, "telegram_config", {}),
+                )
+            except (TaskCancelled, TaskNotReady):
+                return False
             if getattr(downloader, "post_upload", None):
                 downloader.post_upload.bind(file_path, task_id, schedule=True)
             self._file_downloader_map[file_path] = downloader
@@ -977,7 +982,6 @@ class VideoFileHandler:
             self._uploaded_files.discard(file_path)
             self._failed_files.pop(file_path, None)
             if self._parent_monitor:
-                self._parent_monitor._retry_files.discard(file_path)
                 self._parent_monitor._pending_files.discard(file_path)
             return True
 
@@ -1058,8 +1062,10 @@ class VideoFileHandler:
                 status="queued",
                 telegram_config=getattr(self, "telegram_config", {}),
                 allow_cancelled=False,
+                admission="scan",
+                queue_source="local",
             )
-        except TaskCancelled:
+        except (TaskCancelled, TaskNotReady, OSError):
             with self._queue_lock:
                 self._processing_files.discard(file_path)
                 self._queued_files.discard(file_path)
@@ -1094,6 +1100,9 @@ class VideoFileHandler:
             check_cancellation(tracking_task_id)
         except TaskCancelled:
             # 尚未进入识别的条目已由取消请求写入终态。
+            return False
+        if tracking_task_id and get_emos_pause(self.upload_targets):
+            # 仍是持久化的 queued，恢复后由调度器或 qB 扫描重新接收。
             return False
         downloader = getattr(self, "_file_downloader_map", {}).get(file_path)
         if getattr(
@@ -1131,6 +1140,9 @@ class VideoFileHandler:
             return task._process_file_snapshot(file_path, worker_id)
 
     def _record_task(self, file_path, status, **kwargs):
+        retry = kwargs.get("retry")
+        if retry and retry.pause_emos and getattr(self, "_emos_lookup_query", None):
+            kwargs["retry"] = replace(retry, probe_query=self._emos_lookup_query)
         return record_task(
             file_path,
             status,
@@ -1153,6 +1165,7 @@ class VideoFileHandler:
         内部文件处理逻辑（包含元数据获取、API调用、上传）
         """
         self._tracked_task_id = getattr(self, "_requested_task_id", None)
+        self._emos_lookup_query = None
         try:
             self._tracked_task_id = prepare_task(
                 file_path,
@@ -1235,17 +1248,15 @@ class VideoFileHandler:
                     reason = (
                         f"TMDB请求失败: {error_msg}" if error_msg else "TMDB请求失败"
                     )
-                    console_log(f"⚠️  TMDB 请求异常，文件将加入自动重试: {reason}")
+                    console_log(f"⚠️  TMDB 请求异常: {reason}")
                     self._failed_files[file_path] = reason
                     self._record_task(
                         file_path,
                         "failed",
                         error_message=reason,
-                        auto_retry=True,
+                        retry=getattr(self.renamer.tmdb_client, "last_upload_failure", None),
                         end_time=datetime.now(),
                     )
-                    if self._parent_monitor:
-                        self._parent_monitor._retry_files.add(file_path)
                 else:
                     console_log(f"⚠️  建议：请手动处理该文件或确认文件名是否正确")
                     console_log(f"⚠️  文件将跳过上传，等待手动处理\n")
@@ -1300,6 +1311,9 @@ class VideoFileHandler:
             # 只有 upload_targets 包含 emos 时才需要获取 item_id
             needs_emos_item = "emos" in self.upload_targets
             if tmdb_id and media_type and title and needs_emos_item:
+                if get_emos_pause(self.upload_targets):
+                    self._set_upload_stage("queued")
+                    return False
                 # 构建动态 URL，使用实际的 tmdb_id, season, episode
                 try:
                     season_num = int(season) if season not in (None, "") else 1
@@ -1328,27 +1342,15 @@ class VideoFileHandler:
 
                 print(f"[线程#{worker_id}] 正在请求 Emos API: {item_id_url}")
 
-                # 定义 Emos API headers
-                headers = {
-                    "accept": "*/*",
-                    "accept-language": "zh-CN,zh;q=0.9",
-                    "authorization": f"Bearer {self.emos_auth_token}",
-                    "origin": "https://emos.prlo.de",
-                    "priority": "u=1, i",
-                    "referer": "https://emos.prlo.de/",
-                    "sec-ch-ua": '"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"',
-                    "sec-ch-ua-mobile": "?0",
-                    "sec-ch-ua-platform": '"Windows"',
-                    "sec-fetch-dest": "empty",
-                    "sec-fetch-mode": "cors",
-                    "sec-fetch-site": "cross-site",
-                    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-                }
-
+                self._emos_lookup_query = dict(parse_qsl(urlsplit(item_id_url).query))
+                headers = emos_lookup_headers(self.emos_auth_token)
                 # 发送请求
-                response2 = requests.get(item_id_url, headers=headers, timeout=30)
+                try:
+                    response2 = requests.get(item_id_url, headers=headers, timeout=30)
+                    response2.raise_for_status()
+                except requests.RequestException as exc:
+                    raise UploadFailure.from_request(exc, service="EMOS") from exc
                 self._check_cancellation()
-                response2.raise_for_status()
                 result2 = response2.json()
 
                 print(f"[线程#{worker_id}] Emos API 返回: {result2}")
@@ -1430,6 +1432,9 @@ class VideoFileHandler:
                     metadata,
                 )
             elif matched_item_id:
+                if get_emos_pause(self.upload_targets):
+                    self._set_upload_stage("queued")
+                    return False
                 console_log(
                     f"✓ [线程#{worker_id}] 找到匹配的item_id: {matched_item_id}"
                 )
@@ -1493,20 +1498,14 @@ class VideoFileHandler:
 
             # 记录失败原因
             self._failed_files[file_path] = f"API请求失败: {str(e)}"
-            saved = self._record_task(
+            self._record_task(
                 file_path,
                 "failed",
                 error_message=f"API请求失败: {str(e)}",
-                auto_retry=not bool(getattr(self, "_manual_tmdb_override", None)),
+                retry=e.retry if isinstance(e, UploadFailure) else None,
                 end_time=datetime.now(),
             )
 
-            # 如果有父监控器，可以将文件添加到重试队列
-            if saved and self._parent_monitor and not getattr(
-                self, "_manual_tmdb_override", None
-            ):
-                self.logger.info(f"将文件添加到重试队列: {file_path}")
-                self._parent_monitor._retry_files.add(file_path)
         finally:
             from ...notifications.telegram import unbind_task
 
@@ -1552,6 +1551,7 @@ class VideoFileHandler:
 
         # 根据配置决定上传到哪些云盘
         upload_results = {}
+        emos_failure = None
 
         # 洗码：上传前改动文件内容使哈希变化，绕过网盘秒传/去重
         # copy 模式会生成临时副本（原文件不动），上传结束后由 finally 清理
@@ -1622,8 +1622,13 @@ class VideoFileHandler:
                             else:
                                 console_log(f"\n🎉 [线程#{worker_id}] Emos上传成功!")
                         else:
+                            failure = getattr(uploader, "upload_failure", None)
+                            if isinstance(failure, UploadFailure):
+                                if failure.retry and failure.retry.pause_emos:
+                                    raise failure
+                                emos_failure = failure
                             console_log(f"\n❌ [线程#{worker_id}] Emos上传失败!")
-                    except TaskCancelled:
+                    except (TaskCancelled, UploadFailure):
                         raise
                     except Exception as e:
                         console_log(f"\n❌ [线程#{worker_id}] Emos上传异常: {e}")
@@ -2123,16 +2128,19 @@ class VideoFileHandler:
                 self._failed_files[file_path] = (
                     f"部分云盘上传失败: {', '.join(failed_targets)}"
                 )
+                if emos_failure:
+                    self._failed_files[file_path] += f"。{emos_failure}"
+                retry = emos_failure.retry if emos_failure else None
+                if retry and set(self.upload_targets) != {"emos"}:
+                    # 多目标任务可能已经向别的云盘上传成功。
+                    retry = None
                 self._record_task(
                     file_path,
                     "failed",
-                    error_message=f"部分云盘上传失败: {', '.join(failed_targets)}",
-                    auto_retry=True,
+                    error_message=self._failed_files[file_path],
+                    retry=retry,
                     end_time=datetime.now(),
                 )
-                # 加入重试队列，自动重试
-                if self._parent_monitor:
-                    self._parent_monitor._retry_files.add(file_path)
                 log_success(
                     self.logger,
                     "文件元数据获取成功但部分云盘上传失败",
@@ -2161,6 +2169,9 @@ class VideoFileHandler:
                     f"取消前已有目标完成上传：{', '.join(delivered)}"
                 ) from None
             raise
+        except UploadFailure:
+            self._uploading_files.discard(file_path)
+            raise
         except Exception as e:
             console_log(f"\n❌ [线程#{worker_id}] 视频上传错误: {e}")
             self._uploading_files.discard(file_path)
@@ -2170,12 +2181,8 @@ class VideoFileHandler:
                 file_path,
                 "failed",
                 error_message=f"上传异常: {str(e)}",
-                auto_retry=True,
                 end_time=datetime.now(),
             )
-            # 加入重试队列，自动重试
-            if self._parent_monitor:
-                self._parent_monitor._retry_files.add(file_path)
             log_success(
                 self.logger,
                 "文件元数据获取成功但上传出错",
@@ -2201,6 +2208,7 @@ class VideoFileHandler:
         file_path: str,
         tmdb_override: Optional[Dict] = None,
         tracking_task_id=None,
+        admission=None,
     ) -> bool:
         """
         强制处理文件
@@ -2213,6 +2221,8 @@ class VideoFileHandler:
         """
         try:
             if not os.path.exists(file_path):
+                if admission == "scheduled":
+                    fail_waiting_task(tracking_task_id, "源文件不存在")
                 log_failure(self.logger, f"文件不存在: {file_path}")
                 return False
         except Exception as e:
@@ -2232,14 +2242,25 @@ class VideoFileHandler:
                 or file_path in self._processing_files
             ):
                 return False
-            tracking_task_id = prepare_task(
-                file_path,
-                self.upload_targets,
-                tracking_task_id,
-                status="queued",
-                tmdb_override=tmdb_override,
-                telegram_config=getattr(self, "telegram_config", {}),
-            )
+            try:
+                tracking_task_id = prepare_task(
+                    file_path,
+                    self.upload_targets,
+                    tracking_task_id,
+                    status="queued",
+                    tmdb_override=tmdb_override,
+                    telegram_config=getattr(self, "telegram_config", {}),
+                    allow_cancelled=admission is None,
+                    admission=admission,
+                    queue_source="local",
+                )
+            except (TaskCancelled, TaskNotReady):
+                return False
+            except (ValueError, OSError) as exc:
+                if admission != "scheduled":
+                    raise
+                fail_waiting_task(tracking_task_id, str(exc))
+                return False
             self._uploaded_files.discard(file_path)
             self._failed_files.pop(file_path, None)
             self._processing_files.add(file_path)

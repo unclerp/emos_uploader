@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import threading
 from pathlib import Path
 from typing import Generator
 
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 _engine = None
 _SessionLocal = None
+_init_lock = threading.RLock()
 
 
 def get_db_path() -> Path:
@@ -36,47 +38,58 @@ def init_db(db_path: str = None) -> str:
     Returns:
         实际使用的数据库路径
     """
-    global _engine, _SessionLocal
+    with _init_lock:
+        return _initialize_db(db_path)
 
+
+def _initialize_db(db_path):
+    global _engine, _SessionLocal
     path = db_path or str(get_db_path())
-    _engine = create_engine(
+    engine = create_engine(
         f"sqlite:///{path}",
         echo=False,
         connect_args={"check_same_thread": False},
     )
-    _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
+    session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-    Base.metadata.create_all(bind=_engine)
+    Base.metadata.create_all(bind=engine)
     # 已有 SQLite 表不会由 create_all 自动补列；保留所有原记录并幂等升级。
-    if "auto_retry" not in {
-        c["name"] for c in inspect(_engine).get_columns("upload_task")
-    }:
-        with _engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE upload_task ADD COLUMN auto_retry BOOLEAN NOT NULL DEFAULT 0"
+    schema = inspect(engine)
+    columns = {c["name"] for c in schema.get_columns("upload_task")}
+    pause_columns = {c["name"] for c in schema.get_columns("upload_pause")}
+    with engine.begin() as connection:
+        for column, definition in (
+            ("auto_retry", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("next_retry_at", "DATETIME"),
+            ("queue_source", "VARCHAR(16)"),
+        ):
+            if column not in columns:
+                connection.execute(
+                    text(f"ALTER TABLE upload_task ADD COLUMN {column} {definition}")
                 )
-            )
+        if "probe_query" not in pause_columns:
+            connection.execute(text("ALTER TABLE upload_pause ADD COLUMN probe_query TEXT"))
     from .task_tracking import migrate_history, recover_interrupted
 
-    with _SessionLocal() as db:
+    with session_local() as db:
         migrate_history(db)
         recover_interrupted(db)
+    _engine, _SessionLocal = engine, session_local
     logger.info(f"数据库已初始化: {path}")
     return path
 
 
 def get_engine():
-    global _engine
-    if _engine is None:
-        init_db()
+    get_session_local()
     return _engine
 
 
 def get_session_local():
-    global _SessionLocal
     if _SessionLocal is None:
-        init_db()
+        with _init_lock:
+            if _SessionLocal is None:
+                _initialize_db(None)
     return _SessionLocal
 
 

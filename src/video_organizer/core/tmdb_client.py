@@ -12,6 +12,7 @@ import urllib.parse
 from typing import List, Dict, Optional, Callable
 from collections import OrderedDict, deque
 import requests
+from .retry_policy import classify_request_failure
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,7 @@ class TMDBClient:
         self.rate_limit = rate_limit
         self._request_timestamps: deque = deque()
         self.session = requests.Session()
+        self._request_state = threading.local()
         self.last_request_failed = False
         self.last_request_error = None
         self._cache = _RequestCache(maxsize=cache_size)
@@ -367,10 +369,15 @@ class TMDBClient:
         )
         return self._request_with_retry(url, params)
 
+    @property
+    def last_upload_failure(self):
+        return getattr(self._request_state, "upload_failure", None)
+
     def _request_with_retry(
         self, url: str, params: Optional[Dict] = None, cacheable: bool = False
     ) -> Optional[Dict]:
         """发送API请求并处理响应，包含重试机制和进程级限速"""
+        self._request_state.upload_failure = None
         # 请求缓存：仅对可缓存的搜索请求生效，命中则直接返回（不消耗限速预算）
         cache_key = None
         if cacheable:
@@ -391,6 +398,7 @@ class TMDBClient:
         while retry_count >= 0:
             try:
                 response = self.session.get(url, params=params, timeout=self.timeout)
+                self._request_state.upload_failure = None
 
                 # 检查 response 是否为 None
                 if response is None:
@@ -425,7 +433,11 @@ class TMDBClient:
                         )
                         time.sleep(wait_time)
                         continue
-                    return None
+                    last_error = "HTTP 429"
+                    self._request_state.upload_failure = classify_request_failure(
+                        requests.HTTPError(last_error, response=response)
+                    )
+                    break
 
                 # 检查其他客户端错误（4xx）
                 if 400 <= response.status_code < 500:
@@ -446,7 +458,12 @@ class TMDBClient:
                             f"Server error, retrying in {wait_time} seconds..."
                         )
                         time.sleep(wait_time)
-                    continue
+                        continue
+                    last_error = f"HTTP {response.status_code}"
+                    self._request_state.upload_failure = classify_request_failure(
+                        requests.HTTPError(last_error, response=response)
+                    )
+                    break
 
                 response.raise_for_status()
                 self.last_request_failed = False
@@ -458,11 +475,13 @@ class TMDBClient:
                 return data
 
             except requests.exceptions.Timeout as e:
+                self._request_state.upload_failure = classify_request_failure(e)
                 last_error = f"请求超时: {e}"
                 retry_count -= 1
                 self._handle_retry(retry_count, last_error, url)
 
             except requests.exceptions.ConnectionError as e:
+                self._request_state.upload_failure = classify_request_failure(e)
                 last_error = f"连接错误: {e}"
                 retry_count -= 1
                 self._handle_retry(retry_count, last_error, url)
@@ -474,6 +493,7 @@ class TMDBClient:
                 self._handle_retry(retry_count, last_error, url)
 
             except requests.exceptions.RequestException as e:
+                self._request_state.upload_failure = None
                 retry_count -= 1
                 self._handle_retry(retry_count, str(e), url)
 

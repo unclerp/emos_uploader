@@ -4,10 +4,14 @@ import importlib
 import logging
 import sqlite3
 import threading
+from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from queue import Queue
 from unittest.mock import Mock
 
 import pytest
+import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -15,14 +19,19 @@ from video_organizer.database import session, operations as ops
 from video_organizer.database.models import TaskHistory, UploadTask
 from video_organizer.database.task_tracking import (
     TaskCancelled,
+    TaskNotReady,
     check_cancellation,
     prepare_task,
     get_attempts,
+    get_emos_pause,
+    list_ready_local_tasks,
     migrate_history,
     recover_interrupted,
     set_task_status,
 )
 from video_organizer.core.file_handler.handler import VideoFileHandler
+from video_organizer.core.retry_policy import EMOS_CHALLENGE, classify_request_failure
+from video_organizer.upload.emos_uploader import RobustEmosVideoUploader
 
 
 @pytest.fixture
@@ -472,3 +481,143 @@ def test_cancel_upload_and_confirmation_are_mutually_exclusive(api, file):
     assert client.post(f"/tasks/{task}/cancel").status_code == 409
     result(file, task, "completed")
     assert get_attempts(task)["task"]["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "status,headers,transient,pause",
+    [
+        (401, {}, False, False),
+        (403, {}, False, False),
+        (403, {"CF-Mitigated": "challenge"}, False, True),
+        (429, {"Retry-After": "600"}, True, False),
+        (503, {}, True, False),
+        (501, {}, False, False),
+    ],
+)
+def test_http_retry_uses_error_status_and_challenge_header(status, headers, transient, pause):
+    response = requests.Response()
+    response.status_code = status
+    response.headers.update(headers)
+    decision = classify_request_failure(requests.HTTPError(response=response), emos=True)
+    assert decision.transient is transient
+    assert decision.pause_emos is pause
+    if status == 429:
+        assert decision.retry_after > datetime.now() + timedelta(seconds=590)
+    assert not classify_request_failure(ValueError("unknown error"), emos=True).transient
+
+
+def test_retry_budget_is_durable_and_used_only_on_claim(api, file):
+    _, h = api
+    task = prepare_task(file, ["emos"], queue_source="local")
+    retry = classify_request_failure(requests.Timeout())
+    for attempt, delay in enumerate((60, 300, 900)):
+        ended = datetime.now() - timedelta(seconds=delay + 1)
+        ops.record_task(file, "failed", task_id=task, end_time=ended, retry=retry)
+        with session.get_session_local()() as db:
+            recover_interrupted(db)
+            assert db.get(UploadTask, task).next_retry_at == ended + timedelta(seconds=delay)
+        assert list_ready_local_tasks() == [(task, file)]
+        assert get_attempts(task)["task"]["retry_count"] == attempt
+        h._dispatch_waiting_tasks()
+        assert h._upload_queue.get_nowait()[2] == task
+        h._processing_files.clear()
+        h._queued_files.clear()
+    ops.record_task(file, "failed", task_id=task, retry=retry)
+    item = get_attempts(task)["task"]
+    assert item["retry_count"] == 3 and item["next_retry_at"] is None
+    assert list_ready_local_tasks() == []
+    with pytest.raises(TaskNotReady):
+        prepare_task(file, ["emos"], task, admission="qb", status="queued")
+
+
+def test_waiting_retry_can_be_cancelled_before_first_scan(api, file):
+    client, h = api
+    task = prepare_task(file, ["emos"], queue_source="local")
+    retry = classify_request_failure(requests.Timeout())
+    assert ops.record_task(file, "failed", task_id=task, retry=retry, error_message="超时")
+    assert client.get("/tasks/list?status=failed").json()["items"][0]["next_retry_at"]
+    assert client.post(f"/tasks/{task}/cancel").json()["status"] == "cancelled"
+    with session.get_session_local()() as db:
+        recover_interrupted(db)
+    assert list_ready_local_tasks() == []
+    assert not h.force_process_file(file, tracking_task_id=task, admission="scheduled")
+    detail = get_attempts(task)
+    assert [attempt["status"] for attempt in detail["attempts"]] == ["failed", "cancelled"]
+    assert detail["task"]["error"] == "超时"
+
+
+def test_cancellation_wins_over_concurrent_retry_admission(api, file):
+    _, h = api
+    task = prepare_task(file, ["emos"], queue_source="local")
+    ops.record_task(
+        file, "failed", task_id=task,
+        end_time=datetime.now() - timedelta(minutes=2),
+        retry=classify_request_failure(requests.Timeout()),
+    )
+    start = threading.Barrier(2)
+
+    def admit():
+        start.wait(timeout=3)
+        return h.force_process_file(file, tracking_task_id=task, admission="scheduled")
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        result = workers.submit(admit)
+        start.wait(timeout=3)
+        assert h.request_task_cancellation(task) == "cancelled"
+        result.result(timeout=3)
+    assert list_ready_local_tasks() == []
+    assert get_attempts(task)["task"]["status"] == "cancelled"
+    assert not h._process_file_internal(file, tracking_task_id=task)
+
+
+def test_challenge_pauses_new_emos_work_and_requires_explicit_resume(api, file, tmp_path, monkeypatch):
+    client, h = api
+    next_file = tmp_path / "waiting.mkv"
+    next_file.touch()
+    task = prepare_task(file, ["emos"], queue_source="local")
+    waiting = prepare_task(str(next_file), ["emos"], status="queued", queue_source="local")
+    response = requests.Response()
+    response.status_code = 403
+    response.headers["CF-Mitigated"] = "challenge"
+    retry = classify_request_failure(requests.HTTPError(response=response), emos=True)
+    query = {"video_id_type": "tmdb", "tmdb_type": "movie", "video_id_value": "1"}
+    retry = replace(retry, probe_query=query)
+    assert ops.record_task(file, "failed", task_id=task, error_message=EMOS_CHALLENGE, retry=retry)
+    with session.get_session_local()() as db:
+        recover_interrupted(db)
+    assert get_emos_pause(["emos"]) == EMOS_CHALLENGE
+    assert get_attempts(task)["task"]["next_retry_at"] is None
+    assert list_ready_local_tasks() == []
+    assert not h._process_file_internal(str(next_file), tracking_task_id=waiting)
+    assert get_attempts(waiting)["task"]["status"] == "queued"
+    routes = importlib.import_module("video_organizer.web.routers.tasks")
+    routes.get_state_manager().get_config.return_value = {
+        "emos": {"base_url": "https://emos.example", "auth_token": "fake"},
+    }
+    successful_lookup = Mock()
+    successful_lookup.json.return_value = {"video_type": "movie"}
+    request = Mock(return_value=successful_lookup)
+    monkeypatch.setattr(routes.requests, "get", request)
+    assert client.post("/tasks/check-emos").json()["success"]
+    request.assert_called_once()
+    assert request.call_args.kwargs["params"] == query
+    assert list_ready_local_tasks() == []
+    assert client.post("/tasks/resume-emos").json()["success"]
+    assert list_ready_local_tasks() == [(waiting, str(next_file))]
+
+
+def test_unknown_confirmation_requires_exact_id_and_is_never_sent_twice(tmp_path):
+    uploader = RobustEmosVideoUploader("fake", cache_dir=str(tmp_path))
+    uploader.step4_confirm_upload = Mock(side_effect=requests.Timeout())
+    uploader._media_list = Mock(return_value=[{"media_id": "previous", "file_id": "other"}])
+    from video_organizer.core.retry_policy import UploadFailure
+
+    with pytest.raises(UploadFailure, match="确认结果未知") as err:
+        uploader._confirm_or_check("expected", "ve", "9", ("1", "2", "9"))
+    assert err.value.retry is None
+    uploader.step4_confirm_upload.assert_called_once()
+    uploader._media_list.assert_called_once()
+    uploader.step4_confirm_upload.reset_mock()
+    uploader._media_list.return_value = [{"media_id": "found", "file_id": "expected"}]
+    assert uploader._confirm_or_check("expected", "ve", "9", ("1", "2", "9"))["media_id"] == "found"
+    uploader.step4_confirm_upload.assert_called_once()

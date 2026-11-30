@@ -67,6 +67,17 @@ test('已跳过标签请求独立分页状态，不混入已完成', async () =>
     assert.doesNotMatch(p.run('el.taskList.innerHTML'), /已完成|上传失败|retryTrackedTask/);
 });
 
+test('等待自动重试显示下次时间和次数，可以取消', async () => {
+    const p = page([{id: 9, path: '/input/film.mkv', status: 'failed', targets: 'emos',
+        attempt_count: 2, failure_count: 2, retry_count: 1, next_retry_at: '2026-11-30T12:05:00+08:00'}]);
+    await p.run("state.currentTab = 'failed'; updateTaskList()");
+    const html = p.run('el.taskList.innerHTML');
+    assert.match(html, /等待自动重试/);
+    assert.match(html, /下次重试.*已自动重试 1 次/);
+    assert.match(html, /cancelTrackedTask\(9\)/);
+    assert.doesNotMatch(html, /retryTrackedTask\(9\)|clearTrackedTask\(9\)/);
+});
+
 test('队列和处理中可以取消，确认后发送取消请求', async () => {
     const items = [
         {id: 1, status: 'uploading'},

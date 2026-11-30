@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from ...database.operations import get_completed_tasks as db_get_completed
 from ...database.operations import get_failed_tasks as db_get_failed
 from ...database.operations import get_task_counts as db_get_task_counts
+from ...database.operations import get_queued_task_paths
 
 PROGRESS_TERMINAL_STATUSES = frozenset(("completed", "skipped", "failed"))
 PROGRESS_FINISHED_RETENTION_SECONDS = 5
@@ -362,11 +363,10 @@ class StateManager:
         try:
             handler = self._video_handler
             if hasattr(handler, "_queued_files"):
-                return list(
-                    handler._queued_files.difference(
-                        getattr(handler, "_cancelled_queue_files", set())
-                    )
+                queued = handler._queued_files.difference(
+                    getattr(handler, "_cancelled_queue_files", set())
                 )
+                return sorted(queued | get_queued_task_paths())
         except Exception as e:
             self._logger.error(f"获取队列文件失败: {e}")
 

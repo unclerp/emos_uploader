@@ -3,10 +3,13 @@
 import hashlib
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from .models import TaskHistory, UploadTask, UploadAttempt
+from sqlalchemy import and_, literal, or_
+
+from ..core.retry_policy import EMOS_CHALLENGE, RETRY_DELAYS
+from .models import TaskHistory, UploadTask, UploadAttempt, UploadPause
 from .session import get_session_local
 
 # SQLite 写入与同一进程内的首次任务创建串行化。
@@ -15,6 +18,10 @@ lock = threading.RLock()
 
 class TaskCancelled(Exception):
     """工作线程或自动监控遇到已经取消的任务。"""
+
+
+class TaskNotReady(Exception):
+    """扫描到的任务还未到重试时间，或已经结束。"""
 
 
 def _identity(path, targets):
@@ -28,13 +35,26 @@ def _identity(path, targets):
     return str(path), target, fingerprint, key
 
 
-def _append(db, task, history, auto_retry=False):
+def _append(db, task, history, retry=None):
     db.flush()
     db.add(UploadAttempt(task_id=task.id, history_id=history.id))
-    task.auto_retry = history.status == "failed" and auto_retry
     task.status = history.status
     task.error_message = history.error_message
     task.updated_at = history.end_time or history.start_time or datetime.now()
+    task.next_retry_at = None
+    retry_count = task.retry_count or 0
+    if history.status == "failed":
+        if retry and retry.pause_emos:
+            pause = db.get(UploadPause, "emos")
+            if pause is None:
+                pause = UploadPause(target="emos", reason=EMOS_CHALLENGE)
+                db.add(pause)
+            if retry.probe_query and not pause.probe_query:
+                pause.probe_query = json.dumps(retry.probe_query)
+        if retry and retry.transient and retry_count < len(RETRY_DELAYS):
+            due = task.updated_at + timedelta(seconds=RETRY_DELAYS[retry_count])
+            task.next_retry_at = max(due, retry.retry_after) if retry.retry_after else due
+    task.auto_retry = task.next_retry_at is not None
     task.attempt_count = (task.attempt_count or 0) + 1
     task.failure_count = (task.failure_count or 0) + (history.status == "failed")
     task.cleared = False
@@ -68,6 +88,8 @@ def prepare_task(
     tmdb_override=None,
     telegram_config=None,
     allow_cancelled=True,
+    admission=None,
+    queue_source=None,
 ):
     path, target, fingerprint, key = _identity(path, targets)
     with lock, get_session_local()() as db:
@@ -78,9 +100,23 @@ def prepare_task(
         )
         if task_id and task is None:
             raise ValueError("任务不存在")
+        retrying = False
         if task is not None:
             if task.status in ("cancelling", "cancelled") and not allow_cancelled:
                 raise TaskCancelled()
+            if admission:
+                retrying = (
+                    admission in ("qb", "scheduled")
+                    and task.status == "failed"
+                    and task.auto_retry
+                    and task.next_retry_at is not None
+                    and task.next_retry_at <= datetime.now()
+                    and task.retry_count < len(RETRY_DELAYS)
+                )
+                if not retrying and not (
+                    task.status == "queued" and admission in ("qb", "scheduled")
+                ):
+                    raise TaskNotReady()
             if str(Path(task.file_path).absolute()) != path:
                 raise ValueError("任务路径不匹配")
             if task.targets not in ("unknown", target):
@@ -92,12 +128,25 @@ def prepare_task(
                 raise ValueError("当前文件已有独立任务，请重试对应任务")
             task.identity, task.targets, task.fingerprint = key, target, fingerprint
         else:
+            if admission == "scheduled":
+                raise TaskNotReady()
             task = UploadTask(
                 identity=key, file_path=path, targets=target, fingerprint=fingerprint
             )
             db.add(task)
         if tmdb_override:
             task.tmdb_override = json.dumps(tmdb_override)
+        if (
+            admission in ("qb", "scheduled")
+            and "emos" in target.split(",")
+            and db.get(UploadPause, "emos")
+        ):
+            raise TaskNotReady()
+        if queue_source == "qb" or (queue_source and task.queue_source is None):
+            task.queue_source = queue_source
+        if retrying:
+            task.retry_count += 1
+        task.auto_retry, task.next_retry_at = False, None
         task.status, task.updated_at, task.cleared = status, datetime.now(), False
         db.commit()
         result = task.id
@@ -121,7 +170,7 @@ def get_file_task(path, targets):
         return result
 
 
-def append_result(db, history, task_id=None, targets="unknown", auto_retry=False):
+def append_result(db, history, task_id=None, targets="unknown", retry=None):
     task = db.get(UploadTask, task_id) if task_id else None
     if task is None:
         try:
@@ -136,7 +185,7 @@ def append_result(db, history, task_id=None, targets="unknown", auto_retry=False
             )
             db.add(task)
             db.flush()
-    _append(db, task, history, auto_retry=auto_retry)
+    _append(db, task, history, retry=retry)
     return task
 
 
@@ -153,6 +202,8 @@ def serialize(task):
         "targets": task.targets,
         "attempt_count": task.attempt_count,
         "failure_count": task.failure_count,
+        "retry_count": task.retry_count,
+        "next_retry_at": task.next_retry_at.astimezone().isoformat() if task.next_retry_at else None,
         "resolved": task.status in ("completed", "skipped") and task.failure_count > 0,
     }
 
@@ -218,9 +269,13 @@ def recover_interrupted(db):
     """进程重启后不把中断中的重试误报成已解决。"""
     for task in db.query(UploadTask).filter_by(status="cancelling"):
         _append_cancellation(db, task)
-    for task in db.query(UploadTask).filter(
-        UploadTask.status.in_(["queued", "processing", "uploading", "finalizing"])
-    ):
+    db.query(UploadTask).filter(
+        UploadTask.auto_retry.is_(True), UploadTask.next_retry_at.is_(None)
+    ).update({UploadTask.auto_retry: False})
+    for task in db.query(UploadTask).filter(or_(
+        UploadTask.status.in_(["processing", "uploading", "finalizing"]),
+        and_(UploadTask.status == "queued", UploadTask.queue_source.is_(None)),
+    )):
         finalizing = task.status == "finalizing"
         history = TaskHistory(
             file_path=task.file_path,
@@ -233,8 +288,65 @@ def recover_interrupted(db):
             end_time=datetime.now(),
         )
         db.add(history)
-        _append(db, task, history, auto_retry=not finalizing)
+        _append(db, task, history)
     db.commit()
+
+
+def list_ready_local_tasks():
+    with get_session_local()() as db:
+        tasks = db.query(UploadTask).filter(
+            or_(UploadTask.queue_source != "qb", UploadTask.queue_source.is_(None)),
+            or_(
+                and_(UploadTask.status == "queued", UploadTask.queue_source == "local"),
+                and_(
+                    UploadTask.status == "failed",
+                    UploadTask.auto_retry.is_(True),
+                    UploadTask.next_retry_at <= datetime.now(),
+                    UploadTask.retry_count < len(RETRY_DELAYS),
+                ),
+            ),
+        )
+        if db.get(UploadPause, "emos"):
+            tasks = tasks.filter((literal(",") + UploadTask.targets + ",").not_like("%,emos,%"))
+        return [
+            (task.id, task.file_path)
+            for task in tasks.order_by(UploadTask.updated_at, UploadTask.id).limit(100)
+        ]
+
+
+def get_emos_pause(targets):
+    if "emos" not in targets:
+        return None
+    with get_session_local()() as db:
+        pause = db.get(UploadPause, "emos")
+        return pause.reason if pause else None
+
+
+def get_emos_probe_query():
+    with get_session_local()() as db:
+        pause = db.get(UploadPause, "emos")
+        return json.loads(pause.probe_query) if pause and pause.probe_query else None
+
+
+def resume_emos():
+    with lock, get_session_local()() as db:
+        pause = db.get(UploadPause, "emos")
+        if pause:
+            db.delete(pause)
+            db.commit()
+
+
+def fail_waiting_task(task_id, reason):
+    with lock, get_session_local()() as db:
+        task = db.get(UploadTask, task_id)
+        if task and (task.status == "queued" or (task.status == "failed" and task.auto_retry)):
+            history = TaskHistory(
+                file_path=task.file_path, status="failed", error_message=reason,
+                end_time=datetime.now(),
+            )
+            db.add(history)
+            _append(db, task, history)
+            db.commit()
 
 
 def set_task_status(task_id, status):
@@ -259,7 +371,8 @@ def check_cancellation(task_id):
 
 def _append_cancellation(db, task):
     history = TaskHistory(
-        file_path=task.file_path, status="cancelled", end_time=datetime.now()
+        file_path=task.file_path, status="cancelled", end_time=datetime.now(),
+        error_message=task.error_message if task.status == "failed" else None,
     )
     db.add(history)
     _append(db, task, history)
@@ -272,12 +385,13 @@ def cancel_task(task_id):
         if task is None:
             return None
         was_queued = task.status == "queued"
-        if was_queued:
+        if was_queued or (task.status == "failed" and task.auto_retry):
             _append_cancellation(db, task)
             db.commit()
         elif task.status in ("processing", "uploading"):
             task.status, task.updated_at = "cancelling", datetime.now()
             task.auto_retry = False
+            task.next_retry_at = None
             db.commit()
         elif task.status == "finalizing":
             raise ValueError("已开始向服务端确认上传结果，请等待确认完成")
