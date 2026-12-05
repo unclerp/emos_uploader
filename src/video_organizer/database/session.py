@@ -56,7 +56,6 @@ def _initialize_db(db_path):
     # 已有 SQLite 表不会由 create_all 自动补列；保留所有原记录并幂等升级。
     schema = inspect(engine)
     columns = {c["name"] for c in schema.get_columns("upload_task")}
-    pause_columns = {c["name"] for c in schema.get_columns("upload_pause")}
     with engine.begin() as connection:
         for column, definition in (
             ("auto_retry", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -68,8 +67,6 @@ def _initialize_db(db_path):
                 connection.execute(
                     text(f"ALTER TABLE upload_task ADD COLUMN {column} {definition}")
                 )
-        if "probe_query" not in pause_columns:
-            connection.execute(text("ALTER TABLE upload_pause ADD COLUMN probe_query TEXT"))
     from .task_tracking import migrate_history, recover_interrupted
 
     with session_local() as db:

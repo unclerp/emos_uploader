@@ -18,7 +18,7 @@ from ..database.session import get_session_local
 from .queue_media import completed_media_lines, summary_pages
 from .telegram import digest, enabled
 
-TERMINAL = {"completed", "skipped", "failed", "cancelled"}
+TERMINAL = {"completed", "skipped", "failed", "cancelled", "paused"}
 
 
 def destination(config):
@@ -143,19 +143,25 @@ class QueueOverview:
                 if blocked_by_cancellation(db, action):
                     operations["blocked_cancelled"] += 1
                     continue
-                failed = (
-                    db.query(UploadTask.id)
+                blocked = {
+                    status
+                    for (status,) in db.query(UploadTask.status)
                     .join(
                         DownloadFileBinding,
                         DownloadFileBinding.task_id == UploadTask.id,
                     )
                     .filter(
                         DownloadFileBinding.group_key == action.identity,
-                        UploadTask.status == "failed",
+                        UploadTask.status.in_(("failed", "paused")),
                     )
-                    .first()
-                )
-                operations["blocked" if failed else "pending"] += 1
+                    .distinct()
+                }
+                if "failed" in blocked:
+                    operations["blocked"] += 1
+                elif "paused" in blocked:
+                    operations["blocked_paused"] += 1
+                else:
+                    operations["pending"] += 1
             elif action.status in ("moving", "deleting"):
                 operations["pending"] += 1
             elif action.status == "failed":
@@ -172,6 +178,7 @@ class QueueOverview:
             (
                 "⚠️ 本轮结束，有失败待处理"
                 if issues
+                else "⚠️ 本轮结束，有暂停待处理" if counts["paused"]
                 else "📋 本轮结束" if counts["cancelled"] else "✅ 本轮全部完成"
             )
             if run.finished_at
@@ -190,6 +197,8 @@ class QueueOverview:
         ]
         if counts["cancelled"]:
             lines.insert(6, f"🛑 已取消：{counts['cancelled']}")
+        if counts["paused"]:
+            lines.insert(6, f"⏸️ 已暂停：{counts['paused']}")
         for task in active[:8]:
             progress = self.dispatcher.latest_progress.get(f"task:{task.id}")
             detail = {"cancelling": "取消中", "finalizing": "正在确认上传结果"}.get(task.status) or (
@@ -228,6 +237,8 @@ class QueueOverview:
             )
             if operations["blocked_cancelled"]:
                 lines.append(f"被上传取消阻塞 {operations['blocked_cancelled']}")
+            if operations["blocked_paused"]:
+                lines.append(f"被上传暂停阻塞 {operations['blocked_paused']}")
         lines.append(f"本轮开始：{run.started_at:%m-%d %H:%M}")
         return "\n".join(lines)
 

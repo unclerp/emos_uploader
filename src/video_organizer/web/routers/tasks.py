@@ -7,7 +7,6 @@
 import logging
 import asyncio
 import threading
-import requests
 from typing import Dict, List, Optional
 from datetime import datetime
 
@@ -22,13 +21,11 @@ from ...database.operations import (
     delete_failed_task,
     delete_all_failed_tasks,
 )
-from ...core.retry_policy import UploadFailure
-from ...database.task_tracking import get_emos_pause, get_emos_probe_query, resume_emos
-from ...upload.emos_uploader import emos_lookup_headers
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+RETRYABLE_TASK_STATUSES = ("failed", "paused")
 
 
 class TaskStatusResponse(BaseModel):
@@ -42,7 +39,6 @@ class TaskStatusResponse(BaseModel):
     resolved_count: int = 0
     is_running: bool
     last_update: Optional[str] = None
-    emos_pause: Optional[str] = None
 
 
 class TaskListResponse(BaseModel):
@@ -222,7 +218,6 @@ async def get_task_status():
             resolved_count=status.resolved_count,
             is_running=status.is_running,
             last_update=status.last_update.isoformat() if status.last_update else None,
-            emos_pause=get_emos_pause(("emos",)),
         )
     except Exception as e:
         logger.error(f"获取任务状态失败: {e}")
@@ -560,40 +555,6 @@ def request_task_cancellation(task_id: int):
     return {"success": True, "status": status}
 
 
-@router.post("/check-emos")
-def check_emos_connection():
-    query = get_emos_probe_query()
-    if not query:
-        raise HTTPException(status_code=409, detail="没有可用于检查的 EMOS 条目")
-    config = get_state_manager().get_config().get("emos", {})
-    base_url = str(config.get("base_url") or "").strip().rstrip("/")
-    token = str(config.get("auth_token") or "").split("#")[0].split(";")[0].strip()
-    if not base_url or not token:
-        raise HTTPException(status_code=409, detail="请先填写 EMOS 地址和认证令牌")
-    try:
-        response = requests.get(
-            f"{base_url}/api/video/getVideoId", params=query,
-            headers=emos_lookup_headers(token), timeout=12, allow_redirects=False,
-        )
-        response.raise_for_status()
-        result = response.json()
-    except requests.RequestException as exc:
-        failure = UploadFailure.from_request(exc, service="EMOS")
-        raise HTTPException(status_code=409, detail=str(failure)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail="EMOS 查询返回异常") from exc
-    if not isinstance(result, dict) or result.get("video_type") not in ("tv", "movie"):
-        raise HTTPException(status_code=409, detail="EMOS 查询没有返回有效条目")
-    return {"success": True}
-
-
-@router.post("/resume-emos")
-def resume_emos_queue():
-    resume_emos()
-    get_state_manager().notify_dashboard_update()
-    return {"success": True}
-
-
 @router.post("/retry")
 async def retry_failed_task(request: RetryRequest):
     """
@@ -620,26 +581,27 @@ async def retry_failed_task(request: RetryRequest):
             matches = [
                 item
                 for item in items
-                if item["path"] == file_path and item["status"] == "failed"
+                if item["path"] == file_path and item["status"] in RETRYABLE_TASK_STATUSES
             ]
             if len(matches) != 1:
                 raise HTTPException(
-                    status_code=409, detail="请在任务列表选择具体的失败任务"
+                    status_code=409, detail="请在任务列表选择要重试的任务"
                 )
             task_id = matches[0]["id"]
         detail = get_attempts(task_id)
         if (
             not detail
             or detail["task"]["path"] != file_path
-            or detail["task"]["status"] != "failed"
+            or detail["task"]["status"] not in RETRYABLE_TASK_STATUSES
             or detail["task"]["next_retry_at"]
         ):
-            raise HTTPException(status_code=409, detail="任务不处于可重试的失败状态")
+            raise HTTPException(status_code=409, detail="任务当前不可重试")
         try:
             accepted = handler.force_process_file(
                 file_path,
                 tmdb_override=detail["tmdb_override"],
                 tracking_task_id=task_id,
+                admission="retry",
             )
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -674,7 +636,7 @@ async def retry_all_failed_tasks():
         retried_count = 0
         skipped = 0
         for item in items:
-            if item["status"] != "failed" or item["next_retry_at"]:
+            if item["status"] not in RETRYABLE_TASK_STATUSES or item["next_retry_at"]:
                 continue
             from ...database.task_tracking import get_attempts
 
@@ -684,17 +646,18 @@ async def retry_all_failed_tasks():
                     item["path"],
                     tmdb_override=detail["tmdb_override"],
                     tracking_task_id=item["id"],
+                    admission="retry",
                 )
                 retried_count += bool(accepted)
                 skipped += not accepted
             except (ValueError, OSError):
                 skipped += 1
 
-        logger.info(f"已重试 {retried_count} 个失败任务")
+        logger.info(f"已重试 {retried_count} 个任务")
 
         return {
             "success": True,
-            "message": f"已重试 {retried_count} 个失败任务",
+            "message": f"已重试 {retried_count} 个任务",
             "retried_count": retried_count,
             "skipped_count": skipped,
         }

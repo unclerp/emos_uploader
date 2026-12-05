@@ -154,7 +154,7 @@
                     <div class="stat-card queue"><div class="stat-label">队列中</div><div class="stat-value" id="stat-queue">0</div></div>
                     <div class="stat-card processing"><div class="stat-label">处理中</div><div class="stat-value" id="stat-processing">0</div></div>
                     <div class="stat-card completed"><div class="stat-label">已完成</div><div class="stat-value" id="stat-completed">0</div></div>
-                    <div class="stat-card failed"><div class="stat-label">未解决失败</div><div class="stat-value" id="stat-failed">0</div></div>
+                    <div class="stat-card failed"><div class="stat-label">失败与暂停</div><div class="stat-value" id="stat-failed">0</div></div>
                     <div class="stat-card completed"><div class="stat-label">重试已解决</div><div class="stat-value" id="stat-resolved">0</div></div>
                 </div>
                 <div class="card">
@@ -216,18 +216,13 @@
                     <h1 class="page-title">任务管理</h1>
                     <p class="page-subtitle">查看和管理处理任务</p>
                 </div>
-                <div id="emosPause" class="card" hidden>
-                    <p id="emosPauseMessage" role="status"></p>
-                    <button id="checkEmosBtn" type="button" class="btn btn-secondary btn-sm">检查 EMOS 连接</button>
-                    <button id="resumeEmosBtn" type="button" class="btn btn-primary btn-sm">恢复 EMOS 上传</button>
-                </div>
                 <div class="tabs">
                     <div class="tab active" data-tab="queued">队列中</div>
                     <div class="tab" data-tab="processing">处理中</div>
                     <div class="tab" data-tab="completed">已完成</div>
                     <div class="tab" data-tab="skipped">已跳过</div>
                     <div class="tab" data-tab="cancelled">已取消</div>
-                    <div class="tab" data-tab="failed">失败与重试</div>
+                    <div class="tab" data-tab="failed">失败与暂停</div>
                     <div class="tab" data-tab="post-upload">上传后操作</div>
                 </div>
                 <div class="card">

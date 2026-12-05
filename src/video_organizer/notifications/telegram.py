@@ -587,6 +587,7 @@ def task_result_text(path, status, error="", failures=0, attempts=1, targets="")
         "skipped": "⏭️ 已跳过，原失败已解决" if failures else "⏭️ 已跳过",
         "failed": "❌ 重试失败，尚未解决" if failures > 1 else "❌ 上传失败",
         "cancelled": "🛑 已取消",
+        "paused": "⏸️ 已暂停",
     }
     event = {"completed": "success", "skipped": "skipped", "failed": "failure"}.get(
         status
@@ -614,7 +615,7 @@ def notify_task_result(
         )
     if event:
         return dispatcher.submit(config, scope, text, terminal=True, event=event)
-    if status == "cancelled" and enabled(config, "progress"):
+    if status in ("cancelled", "paused") and enabled(config, "progress"):
         with dispatcher.lock, get_session_local()() as db:
             target = dispatcher.delivery_target(config)
             row = db.get(TelegramDelivery, digest("\0".join((*target, scope))))

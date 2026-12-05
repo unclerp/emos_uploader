@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Dict, Optional
+from typing import Optional
 
 from requests import exceptions
 
@@ -17,7 +17,6 @@ class RetryDecision:
     transient: bool = False
     retry_after: Optional[datetime] = None
     pause_emos: bool = False
-    probe_query: Optional[Dict[str, str]] = None
 
 
 def retry_after_time(header):

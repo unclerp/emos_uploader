@@ -7,12 +7,10 @@ import subprocess
 import requests
 import threading
 import logging
-from dataclasses import replace
 from datetime import datetime
 from queue import Queue, Empty
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
-from urllib.parse import parse_qsl, urlsplit
 
 # 导入项目内部的上传工具
 from ...upload.emos_uploader import RobustEmosVideoUploader, emos_lookup_headers
@@ -40,7 +38,6 @@ from ...database.task_tracking import (
     cancel_task,
     check_cancellation,
     fail_waiting_task,
-    get_emos_pause,
     get_file_task,
     list_ready_local_tasks,
     prepare_task,
@@ -1101,9 +1098,6 @@ class VideoFileHandler:
         except TaskCancelled:
             # 尚未进入识别的条目已由取消请求写入终态。
             return False
-        if tracking_task_id and get_emos_pause(self.upload_targets):
-            # 仍是持久化的 queued，恢复后由调度器或 qB 扫描重新接收。
-            return False
         downloader = getattr(self, "_file_downloader_map", {}).get(file_path)
         if getattr(
             downloader, "requires_native_readiness", False
@@ -1140,9 +1134,6 @@ class VideoFileHandler:
             return task._process_file_snapshot(file_path, worker_id)
 
     def _record_task(self, file_path, status, **kwargs):
-        retry = kwargs.get("retry")
-        if retry and retry.pause_emos and getattr(self, "_emos_lookup_query", None):
-            kwargs["retry"] = replace(retry, probe_query=self._emos_lookup_query)
         return record_task(
             file_path,
             status,
@@ -1311,9 +1302,6 @@ class VideoFileHandler:
             # 只有 upload_targets 包含 emos 时才需要获取 item_id
             needs_emos_item = "emos" in self.upload_targets
             if tmdb_id and media_type and title and needs_emos_item:
-                if get_emos_pause(self.upload_targets):
-                    self._set_upload_stage("queued")
-                    return False
                 # 构建动态 URL，使用实际的 tmdb_id, season, episode
                 try:
                     season_num = int(season) if season not in (None, "") else 1
@@ -1342,7 +1330,6 @@ class VideoFileHandler:
 
                 print(f"[线程#{worker_id}] 正在请求 Emos API: {item_id_url}")
 
-                self._emos_lookup_query = dict(parse_qsl(urlsplit(item_id_url).query))
                 headers = emos_lookup_headers(self.emos_auth_token)
                 # 发送请求
                 try:
@@ -1432,9 +1419,6 @@ class VideoFileHandler:
                     metadata,
                 )
             elif matched_item_id:
-                if get_emos_pause(self.upload_targets):
-                    self._set_upload_stage("queued")
-                    return False
                 console_log(
                     f"✓ [线程#{worker_id}] 找到匹配的item_id: {matched_item_id}"
                 )
@@ -1493,6 +1477,12 @@ class VideoFileHandler:
             # 让键盘中断正常传播
             raise
         except Exception as e:
+            retry = e.retry if isinstance(e, UploadFailure) else None
+            if retry and retry.pause_emos:
+                self._record_task(
+                    file_path, "paused", error_message=str(e), end_time=datetime.now()
+                )
+                return False
             log_exception(self.logger, f"获取元数据时发生错误: {file_path}")
             console_log(f"\n✗ API请求失败: {e}")
 
@@ -1502,7 +1492,7 @@ class VideoFileHandler:
                 file_path,
                 "failed",
                 error_message=f"API请求失败: {str(e)}",
-                retry=e.retry if isinstance(e, UploadFailure) else None,
+                retry=retry,
                 end_time=datetime.now(),
             )
 

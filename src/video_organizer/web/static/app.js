@@ -79,10 +79,6 @@ function cacheElements() {
     el.refreshTasksBtn = document.getElementById('refreshTasksBtn');
     el.clearFailedBtn = document.getElementById('clearFailedBtn');
     el.retryAllBtn = document.getElementById('retryAllBtn');
-    el.emosPause = document.getElementById('emosPause');
-    el.emosPauseMessage = document.getElementById('emosPauseMessage');
-    el.checkEmosBtn = document.getElementById('checkEmosBtn');
-    el.resumeEmosBtn = document.getElementById('resumeEmosBtn');
     el.configEditor = document.getElementById('config-editor');
     el.reloadConfigBtn = document.getElementById('reloadConfigBtn');
     el.saveConfigBtn = document.getElementById('saveConfigBtn');
@@ -185,29 +181,7 @@ function bindEvents() {
         showConfirm('清除失败记录', '确定要清除所有失败记录吗？此操作不可撤销。', clearAllFailedTasks);
     });
     el.retryAllBtn.addEventListener('click', () => {
-        showConfirm('重试全部', '确定要重试所有失败的任务吗？', retryAllFailedTasks);
-    });
-    el.checkEmosBtn?.addEventListener('click', async () => {
-        el.checkEmosBtn.disabled = true;
-        try {
-            await apiRequest('/tasks/check-emos', {method: 'POST'});
-            showToast('EMOS 只读查询成功，可以恢复上传', 'success');
-        } catch (e) {
-            showToast(e.message, 'error');
-        } finally {
-            el.checkEmosBtn.disabled = false;
-        }
-    });
-    el.resumeEmosBtn?.addEventListener('click', () => {
-        showConfirm('恢复 EMOS 上传', '确认 EMOS 已恢复可用？恢复后，队列中等待的任务会继续处理。', async () => {
-            try {
-                await apiRequest('/tasks/resume-emos', {method: 'POST'});
-                await loadStatus();
-                await updateTaskList();
-            } catch (e) {
-                showToast(e.message, 'error');
-            }
-        });
+        showConfirm('重试全部', '确定要重试所有可重试的任务吗？', retryAllFailedTasks);
     });
     el.reloadConfigBtn.addEventListener('click', reloadConfig);
     setInterval(refreshConfigApplicationStatus, 5000);
@@ -382,10 +356,6 @@ function updateStatusDisplay() {
     el.statCompleted.textContent = s.completed_count;
     el.statFailed.textContent = s.failed_count;
     el.statResolved.textContent = s.resolved_count || 0;
-    if (el.emosPause) {
-        el.emosPause.hidden = !s.emos_pause;
-        el.emosPauseMessage.textContent = s.emos_pause ? `EMOS 上传已暂停 · ${s.emos_pause}` : '';
-    }
 }
 
 // ===== 任务 =====
@@ -425,7 +395,7 @@ async function updateTaskList() {
                 <td class="col-path" style="font-family:monospace;font-size:0.8125rem">${escapeHtml(file.path)}<br><small>目标：${escapeHtml(file.targets === 'unknown' ? '历史记录（目标未知）' : file.targets)}</small></td>
                 <td class="col-status"><span class="badge ${file.status === 'skipped' ? 'badge-info' : 'badge-' + activityStatusTone(file.next_retry_at ? 'queued' : file.status)}">${taskStatusLabel(file)}</span>${file.error ? `<br><small>${escapeHtml(file.error)}</small>` : ''}<br><small>已尝试 ${file.attempt_count} 次 · 失败 ${file.failure_count} 次</small>${file.next_retry_at ? `<br><small>下次重试 ${escapeHtml(new Date(file.next_retry_at).toLocaleString('zh-CN', {hour12: false}))} · 已自动重试 ${file.retry_count} 次</small>` : ''}</td>
                 <td class="col-time">${formatRelativeTime(file.time)}</td>
-                <td class="col-actions"><button class="btn btn-secondary btn-sm" onclick="showTaskHistory(${file.id})">尝试历史</button>${file.next_retry_at || ['queued', 'processing', 'uploading'].includes(file.status) ? `<button class="btn btn-danger btn-sm" onclick="cancelTrackedTask(${file.id})">取消</button>` : ''}${file.status === 'failed' && !file.next_retry_at ? `<button class="btn btn-primary btn-sm" onclick="retryTrackedTask(${file.id})">重试</button><button class="btn btn-danger btn-sm" onclick="clearTrackedTask(${file.id})">清除</button>` : ''}</td>
+                <td class="col-actions"><button class="btn btn-secondary btn-sm" onclick="showTaskHistory(${file.id})">尝试历史</button>${file.next_retry_at || ['queued', 'processing', 'uploading', 'paused'].includes(file.status) ? `<button class="btn btn-danger btn-sm" onclick="cancelTrackedTask(${file.id})">取消</button>` : ''}${['failed', 'paused'].includes(file.status) && !file.next_retry_at ? `<button class="btn btn-primary btn-sm" onclick="retryTrackedTask(${file.id})">重试</button>` : ''}${file.status === 'failed' && !file.next_retry_at ? `<button class="btn btn-danger btn-sm" onclick="clearTrackedTask(${file.id})">清除</button>` : ''}</td>
             </tr>`).join('');
         }
         updateTaskPagination(data);
@@ -2739,12 +2709,12 @@ async function runRecycleClean(provider, dryRun) {
 
 
 function activityStatusTone(status) {
-    return {completed: 'success', failed: 'danger', queued: 'warning', processing: 'warning', uploading: 'warning', cancelling: 'warning', finalizing: 'warning', skipped: 'muted'}[status] || 'muted';
+    return {completed: 'success', failed: 'danger', paused: 'warning', queued: 'warning', processing: 'warning', uploading: 'warning', cancelling: 'warning', finalizing: 'warning', skipped: 'muted'}[status] || 'muted';
 }
 
 function taskStatusLabel(task) {
     if (task.status === 'failed' && task.next_retry_at) return '等待自动重试';
-    if (task.status === 'failed' && task.error?.includes('Cloudflare 浏览器验证')) return '需要人工处理';
+    if (task.status === 'paused') return '已暂停';
     if (['completed','skipped'].includes(task.status) && task.post_upload?.status === 'failed') {
         return `${task.status === 'skipped' ? '已跳过' : '上传完成'}，${task.post_upload.kind === 'move' ? '移动' : '删除'}失败`;
     }
@@ -2784,7 +2754,7 @@ async function showTaskHistory(id) {
         const data = await apiRequest(`/tasks/history/${id}`);
         el.modalTitle.textContent = taskStatusLabel(data.task);
         el.modalFooter.style.display = 'flex';
-        const attemptLabels = {skipped:'已跳过', completed:'成功', cancelled:'已取消'};
+        const attemptLabels = {skipped:'已跳过', completed:'成功', cancelled:'已取消', paused:'已暂停'};
         el.modalBody.innerHTML = `<p style="overflow-wrap:anywhere">${escapeHtml(data.task.path)}</p><p>目标：${escapeHtml(data.task.targets === 'unknown' ? '历史记录（目标未知）' : data.task.targets)}</p><p>共尝试 ${data.task.attempt_count} 次，失败 ${data.task.failure_count} 次</p><ol>${data.attempts.map((a, i) => `<li style="margin:12px 0">第 ${i+1} 次：${attemptLabels[a.status] || '失败'} · ${escapeHtml(a.time ? new Date(a.time).toLocaleString() : '')}${a.error ? `<br><span style="overflow-wrap:anywhere">${escapeHtml(a.error)}</span>` : ''}</li>`).join('')}</ol>`;
         el.modalConfirmBtn.textContent = '关闭';
         el.modalConfirmBtn.onclick = hideModal;

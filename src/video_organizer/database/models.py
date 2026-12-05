@@ -146,11 +146,12 @@ class UploadTask(Base):
 
 
 class UploadPause(Base):
+    """旧版全局暂停记录，仅用于升级迁移。"""
+
     __tablename__ = "upload_pause"
 
     target: Mapped[str] = mapped_column(String(32), primary_key=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
-    probe_query: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
 class UploadAttempt(Base):
