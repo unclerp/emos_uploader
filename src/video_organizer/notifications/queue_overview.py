@@ -1,5 +1,6 @@
 """持久的 Telegram 队列总览，每轮在原消息中追加完成片单。"""
 
+import re
 import time
 from collections import Counter
 from datetime import datetime
@@ -19,6 +20,40 @@ from .queue_media import completed_media_lines, summary_pages
 from .telegram import digest, enabled
 
 TERMINAL = {"completed", "skipped", "failed", "cancelled", "paused"}
+CURRENT_FILE = "当前 "
+_EPISODE = re.compile(r"(?i)(?<![a-z0-9])s\d{1,3}e\d{1,4}(?![a-z0-9])")
+
+
+def display_filename(path):
+    name = " ".join(Path(path).name.splitlines())
+    head, tail = 47, 40
+    if len(name) <= head + tail + 1:
+        return name
+    episode = _EPISODE.search(name)
+    if episode and episode.end() > head and episode.start() < len(name) - tail:
+        label = episode.group()
+        end = name[max(len(name) - tail, episode.end()):]
+        return f"{name[:head - len(label) - 1]}…{label}…{end}"
+    return f"{name[:head]}…{name[-tail:]}"
+
+
+def message_entities(text):
+    """按最终发送正文的 UTF-16 偏移，仅把正在处理的文件名标为行内代码。"""
+    entities = []
+    offset = 0
+    for line in text.split("\n"):
+        if line.startswith((CURRENT_FILE, "当前：")):
+            name, separator, _ = line[len(CURRENT_FILE):].rpartition(" · ")
+            if separator and name:
+                entities.append(
+                    {
+                        "type": "code",
+                        "offset": offset + len(CURRENT_FILE),
+                        "length": len(name.encode("utf-16-le")) // 2,
+                    }
+                )
+        offset += len(line.encode("utf-16-le")) // 2 + 1
+    return entities
 
 
 def destination(config):
@@ -210,7 +245,7 @@ class QueueOverview:
                     else "上传中" if task.status == "uploading" else "识别／处理中"
                 )
             )
-            lines.append(f"当前：{Path(task.file_path).name[:100]} · {detail}")
+            lines.extend(("", f"{CURRENT_FILE}{display_filename(task.file_path)} · {detail}"))
             if progress is not None:
                 filled_file = min(10, max(0, int(progress / 10)))
                 lines.append("▰" * filled_file + "▱" * (10 - filled_file))
@@ -239,6 +274,8 @@ class QueueOverview:
                 lines.append(f"被上传取消阻塞 {operations['blocked_cancelled']}")
             if operations["blocked_paused"]:
                 lines.append(f"被上传暂停阻塞 {operations['blocked_paused']}")
+        if active:
+            lines.append("")
         lines.append(f"本轮开始：{run.started_at:%m-%d %H:%M}")
         return "\n".join(lines)
 

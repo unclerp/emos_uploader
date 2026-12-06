@@ -194,6 +194,55 @@ def test_round_edits_original_message_then_keeps_it_when_next_round_starts(env):
     ] == old_text
 
 
+def test_queue_file_names_are_code_in_send_and_edit_payloads(env):
+    now = datetime.now()
+    long_name = (
+        "Marvels.Iron.Fist.S01E02.Shadow.Hawk.Takes.Flight.2160p."
+        "NF.WEB-DL.DTS-HD.MA.5.1.DoVi.HDR.HEVC-SiC.mkv"
+    )
+    unicode_name = "🥋铁拳<特辑>&.mkv"
+    task = create(env, long_name, status="uploading")
+    create(env, unicode_name, status="processing")
+    env.d.latest_progress[f"task:{task}"] = 43.5
+
+    def code_spans(payload):
+        text = payload["text"].encode("utf-16-le")
+        return [
+            text[2 * start:2 * (start + size)].decode("utf-16-le")
+            for entity in payload["entities"]
+            if entity["type"] == "code"
+            for start, size in [(entity["offset"], entity["length"])]
+        ]
+
+    tick(env, now)
+    assert send(env)
+    first = env.post.call_args.kwargs["json"]
+    shortened, second_name = code_spans(first)
+    assert "…" in shortened and "S01E02" in shortened and shortened.endswith(".mkv")
+    assert second_name == unicode_name
+    assert f"当前 {shortened} · 43.5%" in first["text"]
+    assert f"\n\n当前 {unicode_name} · 识别／处理中" in first["text"]
+    assert "parse_mode" not in first
+
+    env.d.latest_progress[f"task:{task}"] = 44.0
+    tick(env, now + timedelta(seconds=6))
+    assert send(env)
+    edit = env.post.call_args.kwargs["json"]
+    assert env.post.call_args.args[0].endswith("/editMessageText")
+    assert edit["message_id"] == overview()["message_id"]
+    assert code_spans(edit) == [shortened, unicode_name]
+    assert "44.0%" in edit["text"]
+
+
+def test_middle_shortening_preserves_episode_marker_after_a_long_title():
+    from video_organizer.notifications.queue_overview import display_filename
+
+    name = "片" * 99 + ".S01E03." + "标签" * 25 + ".mkv"
+    displayed = display_filename(name)
+    assert displayed.startswith("片") and "…S01E03…" in displayed
+    assert displayed.endswith(".mkv") and len(displayed) <= 88
+
+
 def test_final_summary_lists_only_successful_media_from_its_round(env, monkeypatch):
     compact_config = {**CFG, "compact_mode": True}
     old_task = create(env, "first.mkv", config={})

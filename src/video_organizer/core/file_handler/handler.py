@@ -21,7 +21,7 @@ from ..tmdb_client import TMDBClient
 from ..subtitle_handler import SubtitleHandler, is_hls_segment_subtitle
 from ..hash_washer import HashWasher
 from ..downloader import decode_file_path
-from ..retry_policy import UploadFailure
+from ..retry_policy import EMOS_RECENT_UPLOAD, UploadFailure
 from ...utils.logging_utils import (
     get_logger,
     log_success,
@@ -836,6 +836,7 @@ class VideoFileHandler:
 
             if upload_result:
                 skipped = bool(upload_result.get("skipped"))
+                recent_emos_skip = skipped and upload_result.get("message") == EMOS_RECENT_UPLOAD
                 console_log(
                     "\n⏸️ 资源已存在，已跳过上传" if skipped else "\n🎉 视频上传成功!"
                 )
@@ -845,13 +846,18 @@ class VideoFileHandler:
                 self._record_task(
                     file_path,
                     "skipped" if skipped else "completed",
-                    error_message="资源已存在，重复上传已跳过" if skipped else None,
+                    error_message=(
+                        EMOS_RECENT_UPLOAD if recent_emos_skip
+                        else "资源已存在，重复上传已跳过" if skipped else None
+                    ),
                     end_time=datetime.now(),
                 )
 
                 # 如果配置了上传后删除文件，执行删除操作
-                if self.delete_after_upload and not self._qb_post_upload_managed(
-                    file_path
+                if (
+                    self.delete_after_upload
+                    and not recent_emos_skip
+                    and not self._qb_post_upload_managed(file_path)
                 ):
                     try:
                         # 1. 先暂停下载器中的种子，提前释放文件句柄
@@ -1920,6 +1926,12 @@ class VideoFileHandler:
                     and upload_results[target].get("skipped")
                     for target in required_targets
                 )
+                emos_result = upload_results.get("emos")
+                recent_emos_skip = (
+                    isinstance(emos_result, dict)
+                    and emos_result.get("skipped")
+                    and emos_result.get("message") == EMOS_RECENT_UPLOAD
+                )
                 console_log(
                     f"\n⏸️ [线程#{worker_id}] 资源已存在，所有目标均已跳过"
                     if all_skipped
@@ -1932,7 +1944,10 @@ class VideoFileHandler:
                 self._record_task(
                     file_path,
                     "skipped" if all_skipped else "completed",
-                    error_message="资源已存在，重复上传已跳过" if all_skipped else None,
+                    error_message=(
+                        EMOS_RECENT_UPLOAD if recent_emos_skip
+                        else "资源已存在，重复上传已跳过" if all_skipped else None
+                    ),
                     end_time=datetime.now(),
                     media=(
                         {
@@ -1959,7 +1974,7 @@ class VideoFileHandler:
 
                         # 获取媒体 URL
                         media_url = None
-                        if upload_results.get("emos"):
+                        if emos_result and not recent_emos_skip:
                             media_url = upload_results["emos"].get(
                                 "url"
                             ) or upload_results["emos"].get("media_uuid")
@@ -2041,8 +2056,10 @@ class VideoFileHandler:
 
                 # 如果配置了上传后删除文件，执行删除操作
                 deleted = False
-                if self.delete_after_upload and not self._qb_post_upload_managed(
-                    file_path
+                if (
+                    self.delete_after_upload
+                    and not recent_emos_skip
+                    and not self._qb_post_upload_managed(file_path)
                 ):
                     try:
                         # 尝试从下载器中删除任务

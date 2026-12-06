@@ -10,6 +10,7 @@ from requests import exceptions
 
 RETRY_DELAYS = (60, 300, 900)
 EMOS_CHALLENGE = "EMOS 要求 Cloudflare 浏览器验证"
+EMOS_RECENT_UPLOAD = "此资源您一周内上传过"
 
 
 @dataclass(frozen=True)

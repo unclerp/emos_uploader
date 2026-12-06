@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from video_organizer.core.downloader.qbittorrent_monitor import QBittorrentMonitor
 from video_organizer.core.file_handler.handler import VideoFileHandler
+from video_organizer.core.retry_policy import EMOS_RECENT_UPLOAD
 from video_organizer.core.post_upload import (
     QBPostUpload,
     list_actions,
@@ -92,9 +93,9 @@ def accept(env):
     return [env.h._upload_queue.get_nowait() for _ in env.files]
 
 
-def finish(env, queued, status="completed"):
+def finish(env, queued, status="completed", error=None):
     path, _, task = queued
-    operations.record_task(path, status, task_id=task)
+    operations.record_task(path, status, task_id=task, error_message=error)
     env.h._processing_files.discard(path)
     env.h._queued_files.discard(path)
     return task
@@ -133,6 +134,20 @@ def test_failed_video_blocks_move_and_does_not_hide_upload_failure(env):
     env.qb._poll_once()
     assert get_attempts(task)["task"]["status"] == "failed"
     env.qb.session.post.assert_not_called()
+    assert action()["status"] == "waiting"
+
+
+@pytest.mark.parametrize("kind", ["move", "delete"])
+def test_recent_upload_rejection_does_not_allow_torrent_cleanup(env, kind):
+    env.qb.post_upload = QBPostUpload(
+        env.qb, env.h, {"post_upload_action": kind, "post_upload_move_path": "/qb/archive"}
+    )
+    first, second = accept(env)
+    finish(env, first)
+    finish(env, second, "skipped", error=EMOS_RECENT_UPLOAD)
+    env.qb._poll_once()
+    env.qb.session.post.assert_not_called()
+    assert env.h._upload_queue.empty()
     assert action()["status"] == "waiting"
 
 

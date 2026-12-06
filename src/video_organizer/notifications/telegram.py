@@ -424,6 +424,10 @@ class TelegramDispatcher:
                 from .seek import message_entities
 
                 payload["entities"] = message_entities(snapshot["text"])
+            elif snapshot["scope"].startswith("queue-overview:"):
+                from .queue_overview import message_entities
+
+                payload["entities"] = message_entities(snapshot["text"])
             if snapshot["thread_id"] and not snapshot["message_id"]:
                 payload["message_thread_id"] = int(snapshot["thread_id"])
             silent = snapshot["scope"].startswith(

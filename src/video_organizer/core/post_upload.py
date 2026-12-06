@@ -11,6 +11,7 @@ from sqlalchemy.orm import object_session
 
 from ..database.models import DownloadFileBinding, PostUploadAction, UploadTask
 from ..database.session import get_session_local
+from .retry_policy import EMOS_RECENT_UPLOAD
 
 logger = logging.getLogger(__name__)
 # 热更新的新旧监控器不能对同一种子同时发起操作。
@@ -259,6 +260,7 @@ class QBPostUpload:
             if (
                 task is None
                 or task.status not in TERMINAL_UPLOAD
+                or task.error_message == EMOS_RECENT_UPLOAD
                 or task.targets != action.targets
             ):
                 return False
@@ -279,7 +281,11 @@ class QBPostUpload:
         )
         for binding in bindings:
             task = db.get(UploadTask, binding.task_id)
-            if task is None or task.status not in TERMINAL_UPLOAD:
+            if (
+                task is None
+                or task.status not in TERMINAL_UPLOAD
+                or task.error_message == EMOS_RECENT_UPLOAD
+            ):
                 return False
             paths.extend([binding.current_path, task.file_path])
         paths.extend(

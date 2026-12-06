@@ -12,11 +12,12 @@ import datetime
 import hashlib
 import html
 
-from ..core.retry_policy import UploadFailure
+from ..core.retry_policy import EMOS_RECENT_UPLOAD, UploadFailure
 from ..database.task_tracking import TaskCancelled
 from ..notifications.telegram import notified_upload, notify_progress
 
 _logger = logging.getLogger(__name__)
+UPLOAD_DUPLICATE_MESSAGES = ("此资源您之前上传过", EMOS_RECENT_UPLOAD)
 
 
 def emos_lookup_headers(token):
@@ -513,16 +514,39 @@ class RobustEmosVideoUploader:
                 error_result = response.json()
             except ValueError:
                 error_result = None
-            if isinstance(error_result, dict) and error_result.get("message") == "此资源您之前上传过":
+            if (
+                isinstance(error_result, dict)
+                and error_result.get("message") in UPLOAD_DUPLICATE_MESSAGES
+            ):
                 return error_result
 
         response.raise_for_status()
         result = response.json()
         if not isinstance(result, dict) or not (
-            result.get("file_id") or result.get("message") == "此资源您之前上传过"
+            result.get("file_id") or result.get("message") in UPLOAD_DUPLICATE_MESSAGES
         ):
             raise UploadFailure("EMOS 上传凭证响应缺少文件 ID")
         return result
+
+    def _skip_duplicate_upload(self, file_path, file_size, cache_key, message):
+        print(f"⏸️ EMOS 跳过上传：{message}")
+        if cache_key:
+            self._clear_upload_cache(cache_key)
+        _report_upload_progress(
+            file_path=str(file_path),
+            filename=file_path.name,
+            uploader="emos",
+            progress=100,
+            uploaded_bytes=0,
+            total_bytes=file_size,
+            speed="existing resource",
+            status="skipped",
+        )
+        return {
+            "media_uuid": "EXISTING_RESOURCE_SKIPPED",
+            "skipped": True,
+            "message": message,
+        }
 
     # ─── 各存储类型上传实现 ─────────────────────────────────────────
 
@@ -1612,27 +1636,9 @@ class RobustEmosVideoUploader:
                 step2_result = self.step2_get_upload_token(file_path_obj, file_storage)
 
             self._check_cancel()
-            # 检查是否因为资源已存在而跳过
-            if step2_result.get("message") == "此资源您之前上传过":
-                print(f"检测到文件已存在，跳过后续上传步骤。")
-                print(f"如果需要媒体ID，请注意此场景下无法获取新ID。")
-                # 清除缓存（如果存在）
-                if cache_key:
-                    self._clear_upload_cache(cache_key)
-
-                # 报告上传完成（资源已存在）
-                _report_upload_progress(
-                    file_path=str(file_path_obj),
-                    filename=file_name,
-                    uploader="emos",
-                    progress=100,
-                    uploaded_bytes=0,
-                    total_bytes=file_size,
-                    speed="existing resource",
-                    status="skipped"
-                )
-
-                return {"media_uuid": "EXISTING_RESOURCE_SKIPPED", "skipped": True}
+            message = step2_result.get("message")
+            if message in UPLOAD_DUPLICATE_MESSAGES:
+                return self._skip_duplicate_upload(file_path_obj, file_size, cache_key, message)
 
             file_id = step2_result["file_id"]
 
@@ -1651,21 +1657,9 @@ class RobustEmosVideoUploader:
                 step2_result = self.step2_get_upload_token(file_path_obj, file_storage)
 
                 self._check_cancel()
-                if step2_result.get("message") == "此资源您之前上传过":
-                    print(f"检测到文件已存在，跳过后续上传步骤。")
-                    if cache_key:
-                        self._clear_upload_cache(cache_key)
-                    _report_upload_progress(
-                        file_path=str(file_path_obj),
-                        filename=file_name,
-                        uploader="emos",
-                        progress=100,
-                        uploaded_bytes=0,
-                        total_bytes=file_size,
-                        speed="existing resource",
-                        status="skipped"
-                    )
-                    return {"media_uuid": "EXISTING_RESOURCE_SKIPPED", "skipped": True}
+                message = step2_result.get("message")
+                if message in UPLOAD_DUPLICATE_MESSAGES:
+                    return self._skip_duplicate_upload(file_path_obj, file_size, cache_key, message)
 
                 file_id = step2_result["file_id"]
                 print("\n=== 步骤3（重试）: 上传文件 ===")

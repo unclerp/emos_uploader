@@ -28,7 +28,7 @@ from video_organizer.database.task_tracking import (
     set_task_status,
 )
 from video_organizer.core.file_handler.handler import VideoFileHandler
-from video_organizer.core.retry_policy import EMOS_CHALLENGE, classify_request_failure
+from video_organizer.core.retry_policy import EMOS_CHALLENGE, EMOS_RECENT_UPLOAD, classify_request_failure
 from video_organizer.upload.emos_uploader import RobustEmosVideoUploader
 
 
@@ -374,16 +374,18 @@ def test_synchronous_processing_is_never_in_waiting_list(db, file, force):
 
 
 @pytest.mark.parametrize(
-    "other,expected",
+    "other,expected,emos_notice",
     [
-        ("unused", "skipped"),
-        ({"skipped": True}, "skipped"),
-        ({"fileid": "new"}, "completed"),
-        (None, "failed"),
+        ("unused", "skipped", None),
+        ({"skipped": True}, "skipped", None),
+        ({"fileid": "new"}, "completed", None),
+        (None, "failed", None),
+        ("unused", "skipped", EMOS_RECENT_UPLOAD),
+        ({"fileid": "new"}, "completed", EMOS_RECENT_UPLOAD),
     ],
 )
 def test_duplicate_result_persists_distinct_outcome(
-    db, file, monkeypatch, other, expected
+    db, file, monkeypatch, other, expected, emos_notice
 ):
     from pathlib import Path
     from video_organizer.web.services.state import StateManager
@@ -402,14 +404,21 @@ def test_duplicate_result_persists_distinct_outcome(
     h.renamer = Mock()
     h.renamer.generate_new_path.return_value = Path("Film/film.mkv")
     h.emya_enabled, h.delete_after_upload, h._parent_monitor = False, False, None
+    h.delete_after_upload = bool(emos_notice)
+    h._cleanup_download_task = Mock(side_effect=AssertionError("不能删除文件"))
     h._cleanup_old_records = Mock()
     uploader = Mock()
-    uploader.upload_video.return_value = {"skipped": True, "media_uuid": "existing"}
+    uploader.upload_video.return_value = {
+        "skipped": True, "media_uuid": "existing", "message": emos_notice
+    }
     monkeypatch.setattr(emos, "RobustEmosVideoUploader", Mock(return_value=uploader))
 
     h._execute_upload(file, "ve", "42", 1, 42, "tv", "Film", "S01E01", {})
     detail = get_attempts(h._tracked_task_id)
     assert detail["task"]["status"] == expected
+    if emos_notice:
+        assert detail["task"]["error"] == emos_notice
+        h._cleanup_download_task.assert_not_called()
     assert detail["attempts"][0]["status"] == expected
     assert ops.get_tasks_paginated(expected)[1] == 1
     state = StateManager()
