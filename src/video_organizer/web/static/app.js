@@ -17,7 +17,10 @@ const state = {
     selectedFiles: [],
     manualMounts: [],
     manualDocker: null,
-    manualDirectory: { settingsKey: null, current: '', selectedFile: '', shortcuts: [], browseRequestId: 0 },
+    manualDirectory: {
+        settingsKey: null, current: '', selectedFile: '', shortcuts: [], browseRequestId: 0,
+        sortBy: 'modified-desc', grouping: 'mixed',
+    },
     organizeProvider: 'p123',
     organizePollTimer: null,
     organizeIdsByProvider: {},
@@ -1034,6 +1037,13 @@ function renderConfigField(section, key, value) {
             help = '默认 120 秒，从上一次查询结束后开始计时。';
         }
     }
+    if (section === 'emos' && key === 'auto_chunk_size') {
+        label = '自动分片';
+        help = '适用于 EMOS multipart 上传。按 50 MiB 一档选择大小，单文件最多 800 片。关闭时使用固定分片大小。';
+    }
+    if (section === 'emos' && key === 'chunk_size_mb') {
+        label = '固定分片大小（MiB）';
+    }
     if (section === 'monitoring' && key === 'path_mappings') {
         label = '路径映射';
         help = '把下载器返回的目录前缀换成 Uploader 容器能读到的路径。例如把 /downloads/ready 映射为 /input。视频目录还需要在 Docker 中挂载。qB 填了自己的路径映射时优先用自己的。';
@@ -1451,7 +1461,34 @@ async function browseFile() {
     await browsePath(path);
 }
 
-function showBrowseModal(data) {
+const manualFilenameOrder = new Intl.Collator('zh-CN', {numeric: true});
+const manualModifiedDate = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function sortedManualBrowseEntries(data) {
+    const {sortBy, grouping} = state.manualDirectory;
+    const entries = [
+        ...(data.directories || []).map(name => ({
+            name, type: 'dir', modified_at: data.directory_modified_times?.[name],
+        })),
+        ...(data.files || []).map(file => ({...file, type: 'file'})),
+    ];
+    return entries.sort((a, b) => {
+        if (grouping === 'directories-first' && a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+        if (sortBy !== 'name') {
+            const aHasTime = Number.isFinite(a.modified_at);
+            const bHasTime = Number.isFinite(b.modified_at);
+            if (aHasTime !== bHasTime) return aHasTime ? -1 : 1;
+            if (aHasTime && a.modified_at !== b.modified_at) {
+                return sortBy === 'modified-asc' ? a.modified_at - b.modified_at : b.modified_at - a.modified_at;
+            }
+        }
+        return manualFilenameOrder.compare(a.name, b.name);
+    });
+}
+
+function showBrowseModal(data, focusOption) {
     const titleEl = document.getElementById('modalTitle');
     if (titleEl) titleEl.textContent = '选择文件';
     const prefix = data.path && !data.path.endsWith('/') ? data.path + '/' : data.path;
@@ -1460,25 +1497,39 @@ function showBrowseModal(data) {
         ${data.parent ? `<button class="btn btn-secondary btn-sm" data-path="${escapeHtml(data.parent)}" data-type="parent">..</button>` : ''}
         <div class="file-browser-path" title="${escapeHtml(data.path)}">${escapeHtml(data.path) || '根目录'}</div>
         ${data.path ? '<button type="button" class="btn btn-secondary btn-sm" data-use-manual-directory>使用此目录</button>' : ''}
+        <div class="file-browser-sort-controls">
+            <select class="form-select" data-browse-option="sortBy" aria-label="排序方式">
+                <option value="modified-desc">修改时间 ↓</option>
+                <option value="modified-asc">修改时间 ↑</option>
+                <option value="name">名称</option>
+            </select>
+            <select class="form-select" data-browse-option="grouping" aria-label="目录与文件排列方式">
+                <option value="mixed">混合排序</option>
+                <option value="directories-first">目录优先</option>
+            </select>
+        </div>
     </div><div class="file-list">`;
 
-    (data.directories || []).forEach(dir => {
-        const fullPath = (prefix || '') + dir;
-        html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="dir">
-            <svg class="file-icon folder" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2h-8l-2-2z"/></svg>
-            <span>${escapeHtml(dir)}</span>
-        </div>`;
-    });
-
-    (data.files || []).forEach(file => {
-        const isVideo = ['.mp4','.mkv','.avi','.mov','.wmv','.flv'].includes(file.extension);
-        const fullPath = (prefix || '') + file.name;
-        html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="file">
-            <svg class="file-icon ${isVideo ? 'video' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    sortedManualBrowseEntries(data).forEach(item => {
+        const isDirectory = item.type === 'dir';
+        const isVideo = ['.mp4','.mkv','.avi','.mov','.wmv','.flv'].includes(item.extension);
+        const fullPath = (prefix || '') + item.name;
+        const modified = Number.isFinite(item.modified_at) ? new Date(item.modified_at * 1000) : null;
+        const timestamp = modified
+            ? `<time datetime="${modified.toISOString()}" title="修改时间">${manualModifiedDate.format(modified)}</time>`
+            : '';
+        const icon = isDirectory
+            ? '<svg class="file-icon folder" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2h-8l-2-2z"/></svg>'
+            : `<svg class="file-icon ${isVideo ? 'video' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/>
-            </svg>
-            <span>${escapeHtml(file.name)}</span>
-            <small style="color:var(--text-muted);margin-left:auto">${formatSize(file.size)}</small>
+            </svg>`;
+        html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="${item.type}">
+            ${icon}
+            <span class="file-browser-name">${escapeHtml(item.name)}</span>
+            <small class="file-browser-meta">
+                ${isDirectory ? '' : `<span>${formatSize(item.size)}</span>`}
+                ${timestamp}
+            </small>
         </div>`;
     });
 
@@ -1496,10 +1547,19 @@ function showBrowseModal(data) {
         }
         const useDirectory = body.querySelector('[data-use-manual-directory]');
         if (useDirectory) useDirectory.onclick = () => { useManualDirectory(data.path); hideModal(); };
+        for (const option of body.querySelectorAll('[data-browse-option]')) {
+            const key = option.dataset.browseOption;
+            option.value = state.manualDirectory[key];
+            option.addEventListener('change', () => {
+                state.manualDirectory[key] = option.value;
+                showBrowseModal(data, key);
+            });
+        }
     }
     const footer = document.getElementById('modalFooter');
     if (footer) footer.style.display = 'none';
     showModal();
+    if (focusOption) body?.querySelector(`[data-browse-option="${focusOption}"]`)?.focus();
 }
 
 function onFileListClick(e) {

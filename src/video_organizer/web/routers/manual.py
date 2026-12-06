@@ -5,10 +5,12 @@
 """
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import re
+import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -674,6 +676,7 @@ async def browse_directory(path: str = ""):
                 "path": "",
                 "parent": None,
                 "directories": drives,
+                "directory_modified_times": {},
                 "files": [],
             }
         
@@ -686,18 +689,26 @@ async def browse_directory(path: str = ""):
             raise HTTPException(status_code=400, detail=f"不是有效目录: {path}")
         
         # 获取子目录和文件
-        directories = []
+        directory_modified_times = {}
         files = []
         
         try:
             for item in directory.iterdir():
-                if item.is_dir():
-                    directories.append(item.name)
-                elif item.is_file():
+                try:
+                    info = item.stat()
+                except OSError as exc:
+                    # 文件可能在列出目录后被移动，断开的符号链接也不显示。
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        continue
+                    raise
+                if stat.S_ISDIR(info.st_mode):
+                    directory_modified_times[item.name] = info.st_mtime
+                elif stat.S_ISREG(info.st_mode):
                     files.append({
                         "name": item.name,
-                        "size": item.stat().st_size,
+                        "size": info.st_size,
                         "extension": item.suffix.lower(),
+                        "modified_at": info.st_mtime,
                     })
         except PermissionError:
             raise HTTPException(status_code=403, detail=f"无权限访问目录: {path}")
@@ -709,7 +720,8 @@ async def browse_directory(path: str = ""):
             "success": True,
             "path": directory.as_posix(),
             "parent": parent,
-            "directories": sorted(directories),
+            "directories": sorted(directory_modified_times),
+            "directory_modified_times": directory_modified_times,
             "files": sorted(files, key=lambda x: x["name"]),
         }
         

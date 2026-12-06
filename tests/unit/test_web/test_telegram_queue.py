@@ -668,10 +668,11 @@ def test_transmission_100_percent_does_not_count_upload_success(env):
     task = create(env, "file.mkv", "uploading", config)
     path = str(env.root / "file.mkv")
     tg.bind_task(config, path, task)
-    tg.notify_progress(config, path, "Emos", 100)
+    tg.notify_progress(config, path, "Emos", 100, "已上传：10 GB\n平均速度：38.00 MB/s")
     tick(env, datetime.now())
     assert "等待最终确认" in overview()["text"]
     assert "上传成功：0" in overview()["text"]
+    assert "38.00 MB/s" not in overview()["text"]
     assert not overview()["terminal"]
 
 
@@ -680,17 +681,19 @@ def test_compact_only_overview_with_five_second_progress(env):
     task = create(env, "compact.mkv", "uploading", cfg)
     path = str(env.root / "compact.mkv")
     tg.bind_task(cfg, path, task)
-    tg.notify_progress(cfg, path, "Emos", 60, "已上传：6 GB / 10 GB")
+    tg.notify_progress(cfg, path, "Emos", 60, "已上传：6 GB / 10 GB\n平均速度：38.00 MB/s")
     now = datetime.now()
     tick(env, now)
     assert len(deliveries()) == 1
     assert "60.0%" in overview()["text"] and "▰▰▰▰▰▰▱▱▱▱" in overview()["text"]
-    assert "6 GB / 10 GB" in overview()["text"]
-    tg.notify_progress(cfg, path, "Emos", 80)
+    assert "已上传：6 GB / 10 GB · 38.00 MB/s" in overview()["text"]
+    tg.notify_progress(cfg, path, "Emos", 80, "已上传：8 GB / 10 GB\n平均速度：42.00 MB/s")
     tick(env, now + timedelta(seconds=4))
     assert "60.0%" in overview()["text"]
+    assert "38.00 MB/s" in overview()["text"]
     tick(env, now + timedelta(seconds=5))
     assert "80.0%" in overview()["text"]
+    assert "已上传：8 GB / 10 GB · 42.00 MB/s" in overview()["text"]
     tg.notify_task_result(cfg, task, path, "completed")
     assert len(deliveries()) == 1
 

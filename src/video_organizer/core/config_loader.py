@@ -38,6 +38,7 @@ DEFAULT_CONFIG = {
         "base_url": "https://emos.best",
         "file_storage": "default",
         "chunk_size_mb": 50,
+        "auto_chunk_size": False,
         "max_workers": 3,
         "skip_existing_media": True,
     },

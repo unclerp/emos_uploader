@@ -235,7 +235,8 @@ class QueueOverview:
         if counts["paused"]:
             lines.insert(6, f"⏸️ 已暂停：{counts['paused']}")
         for task in active[:8]:
-            progress = self.dispatcher.latest_progress.get(f"task:{task.id}")
+            scope = f"task:{task.id}"
+            progress = self.dispatcher.latest_progress.get(scope)
             detail = {"cancelling": "取消中", "finalizing": "正在确认上传结果"}.get(task.status) or (
                 "100% · 等待最终确认"
                 if progress is not None and progress >= 100
@@ -249,18 +250,25 @@ class QueueOverview:
             if progress is not None:
                 filled_file = min(10, max(0, int(progress / 10)))
                 lines.append("▰" * filled_file + "▱" * (10 - filled_file))
+                details = self.dispatcher.latest_details.get(scope, "").splitlines()
                 uploaded = next(
-                    (
-                        line
-                        for line in self.dispatcher.latest_details.get(
-                            f"task:{task.id}", ""
-                        ).splitlines()
-                        if line.startswith("已上传")
-                    ),
-                    None,
+                    (line[:100] for line in details if line.startswith("已上传")),
+                    "",
                 )
-                if uploaded:
-                    lines.append(uploaded[:100])
+                speed = ""
+                if task.status == "uploading" and progress < 100:
+                    speed = next(
+                        (
+                            line.partition("：")[2].strip()
+                            for line in details
+                            if line.startswith(("平均速度：", "速度："))
+                        ),
+                        "",
+                    )
+                if uploaded and speed:
+                    lines.append(f"{uploaded} · {speed}")
+                elif uploaded or speed:
+                    lines.append(uploaded or f"速度：{speed}")
         if len(active) > 8:
             lines.append(f"另有 {len(active) - 8} 个文件正在处理")
         if operations:

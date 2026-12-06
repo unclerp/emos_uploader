@@ -18,6 +18,9 @@ from ..notifications.telegram import notified_upload, notify_progress
 
 _logger = logging.getLogger(__name__)
 UPLOAD_DUPLICATE_MESSAGES = ("此资源您之前上传过", EMOS_RECENT_UPLOAD)
+MIB = 1024 * 1024
+AUTO_PART_STEP = 50 * MIB
+MAX_MULTIPART_PARTS = 800
 
 
 def emos_lookup_headers(token):
@@ -97,6 +100,7 @@ class RobustEmosVideoUploader:
         cache_dir=None,
         cache_expire_hours=24,
         max_workers=3,
+        auto_chunk_size=False,
     ):
         self.base_url = base_url.rstrip("/")
         self.upload_failure = None
@@ -108,8 +112,8 @@ class RobustEmosVideoUploader:
             # "origin": base_url,
             # "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         }
-        # 分片大小（由用户配置决定，不设上下限）
         self.chunk_size_mb = chunk_size_mb
+        self.auto_chunk_size = auto_chunk_size
         # 并发上传线程数
         self.max_workers = max(1, min(10, max_workers))
         self.upload_stats = {
@@ -207,10 +211,15 @@ class RobustEmosVideoUploader:
                 print(f"✗ 缓存文件路径不匹配，忽略缓存")
                 return None
 
-            current_file_size = file_path.stat().st_size
+            file_info = file_path.stat()
+            current_file_size = file_info.st_size
             cached_file_size = cache_data.get("file_size")
             if current_file_size != cached_file_size:
                 print(f"✗ 文件大小已变化（缓存: {cached_file_size}, 当前: {current_file_size}），忽略缓存")
+                return None
+
+            if cache_data.get("file_mtime_ns", file_info.st_mtime_ns) != file_info.st_mtime_ns:
+                print("✗ 文件修改时间已变化，忽略缓存")
                 return None
 
             print(f"✓ 加载上传缓存: {cache_key}")
@@ -702,55 +711,15 @@ class RobustEmosVideoUploader:
             pass
         return response.status_code in [200, 201, 202, 204]
 
-    def _cache_multipart_presigns(self, cache_key, file_path, step2_result, file_size, presigns):
-        """缓存 multipart presigns（不可重复获取，有效期1天）"""
+    def _save_multipart_cache(self, cache_key, cache_data):
+        """将分片大小、签名和上传进度一并写入缓存。"""
         cache_file = self._get_cache_file_path(cache_key)
-        cache_data = self._load_upload_cache(cache_key, file_path)
-        if cache_data:
-            cache_data["presigns"] = presigns
-            cache_data["step2_result"] = step2_result
-        else:
-            cache_data = {
-                "cache_key": cache_key,
-                "timestamp": datetime.datetime.now().isoformat(),
-                "file_path": str(file_path),
-                "file_size": file_size,
-                "step2_result": step2_result,
-                "uploaded_chunks": [],
-                "uploaded_etags": [],
-                "presigns": presigns,
-            }
+        temp_file = cache_file.with_suffix(".tmp")
         try:
-            with open(cache_file, 'w', encoding='utf-8') as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
-            print(f"✓ 已缓存 presigns（{len(presigns)} 个分片）")
-        except Exception as e:
-            print(f"✗ 缓存 presigns 失败: {e}")
-
-    def _save_multipart_cache(self, cache_key, step2_result, uploaded_chunks, uploaded_etags, file_path):
-        """保存 multipart 上传缓存"""
-        cache_file = self._get_cache_file_path(cache_key)
-        # 加载已有缓存，保留 presigns
-        cache_data = {"presigns": []}
-        try:
-            if cache_file.exists():
-                with open(cache_file, 'r', encoding='utf-8') as f:
-                    cache_data = json.load(f)
-        except Exception:
-            pass
-        cache_data.update({
-            "cache_key": cache_key,
-            "timestamp": datetime.datetime.now().isoformat(),
-            "file_path": str(file_path),
-            "file_size": file_path.stat().st_size,
-            "step2_result": step2_result,
-            "uploaded_chunks": uploaded_chunks,
-            "uploaded_etags": uploaded_etags,
-        })
-        try:
-            with open(cache_file, 'w', encoding='utf-8') as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
+            with temp_file.open("w", encoding="utf-8") as f:
+                json.dump(cache_data, f, ensure_ascii=False)
+            temp_file.replace(cache_file)
+        except OSError as e:
             print(f"✗ 保存缓存失败: {e}")
 
     def _complete_multipart(self, upload_data, file_path, uploaded_etags, presigns):
@@ -805,60 +774,26 @@ class RobustEmosVideoUploader:
         print(f"存储类型: {upload_type}")
         print(f"文件ID: {file_id}")
 
-        # ─── multipart 类型：请求 presigns 后分片上传 ─────
         if upload_type == "multipart":
-            multipart_size = 0
-            if isinstance(data_field, dict):
-                raw_size = data_field.get("multipart_size", 0)
-                print(f"multipart_size 原始值: {raw_size} (类型: {type(raw_size).__name__})")
-                if isinstance(raw_size, dict):
-                    # 格式: {"min": 5242880, "max": 5368709120}
-                    min_size = raw_size.get("min", 0)
-                    max_size = raw_size.get("max", 0)
-                    # 使用配置的分片大小，但限制在 [min, max] 范围内
-                    configured = self.chunk_size_mb * 1024 * 1024
-                    multipart_size = max(min_size, min(configured, max_size))
-                    print(f"分片大小: min={self._format_size(min_size)}, max={self._format_size(max_size)}")
-                    print(f"使用分片: {self._format_size(multipart_size)}")
-                elif isinstance(raw_size, str):
-                    multipart_size = int(raw_size)
-                else:
-                    multipart_size = int(raw_size)
-
-            if not multipart_size:
-                print(f"✗ multipart 响应缺少 multipart_size")
-                return False
-
-            # 计算分片数
-            num_chunks = math.ceil(file_size / multipart_size)
-            print(f"multipart_size: {self._format_size(multipart_size)}")
-            print(f"总分片数: {num_chunks}")
-
-            # 检查缓存中是否有 presigns（不可重复获取）
-            presigns = None
+            cache_data = None
             if cache_key and resume_from_cache:
                 cache_data = self._load_upload_cache(cache_key, file_path)
-                if cache_data and cache_data.get("presigns"):
-                    presigns = cache_data["presigns"]
-                    print(f"✓ 使用缓存的 presigns（{len(presigns)} 个分片）")
-
-            if not presigns:
-                # 请求 presigns
-                presigns = self._request_multipart_presigns(file_id, num_chunks)
-                if not presigns:
-                    print(f"✗ 获取分片凭证失败")
+            if cache_data and cache_data.get("step2_result", {}).get("file_id") == file_id:
+                chunk_size = cache_data.get("part_size")
+                presigns = cache_data.get("presigns")
+                if not isinstance(chunk_size, int) or chunk_size <= 0 or not presigns:
+                    print("✗ multipart 缓存缺少分片大小或凭证，需要重新申请上传凭证")
                     return False
+            else:
+                cache_data = None
+                storage_size = data_field.get("multipart_size") if isinstance(data_field, dict) else None
+                chunk_size = self._multipart_size(file_size, storage_size)
+                count = (file_size + chunk_size - 1) // chunk_size
+                presigns = self._request_multipart_presigns(file_id, count)
 
-                print(f"✓ 获取到 {len(presigns)} 个分片凭证")
-
-                # 缓存 presigns（不可重复获取，有效期1天）
-                if cache_key:
-                    self._cache_multipart_presigns(cache_key, file_path, upload_data, file_size, presigns)
-
-            # 分片上传
             return self._step3_multipart(
-                file_path, upload_data, file_size, presigns,
-                cache_key, resume_from_cache
+                file_path, upload_data, file_size, presigns, cache_key,
+                chunk_size=chunk_size, cache_data=cache_data,
             )
 
         # ─── 其他类型：onedrive / r2 / tusd ─────
@@ -877,6 +812,39 @@ class RobustEmosVideoUploader:
         else:
             print(f"未知存储类型 '{upload_type}'，尝试使用 onedrive 方式上传")
             return self._step3_onedrive(file_path, upload_url, file_size, cache_key, resume_from_cache)
+
+    def _multipart_size(self, file_size, storage_size):
+        """选出符合 EMOS 限制的分片大小，以字节为单位。"""
+        required = (file_size + MAX_MULTIPART_PARTS - 1) // MAX_MULTIPART_PARTS
+        if isinstance(storage_size, dict):
+            minimum = int(storage_size.get("min", 0))
+            maximum = int(storage_size.get("max", 0))
+            if not 0 < minimum <= maximum:
+                raise UploadFailure("EMOS 返回的分片大小范围无效")
+            if self.auto_chunk_size:
+                # 在服务端允许的 50 MiB 档位中，优先取基础大小，并按片数上限升档。
+                smallest = max(minimum, required)
+                first_tier = ((smallest + AUTO_PART_STEP - 1) // AUTO_PART_STEP) * AUTO_PART_STEP
+                last_tier = (maximum // AUTO_PART_STEP) * AUTO_PART_STEP
+                if first_tier > last_tier:
+                    raise UploadFailure(
+                        f"EMOS 允许的范围内没有可将文件分为 {MAX_MULTIPART_PARTS} 片以内的 50 MiB 档位"
+                    )
+                preferred = AUTO_PART_STEP if file_size < 4 * 1024 * MIB else 2 * AUTO_PART_STEP
+                chunk_size = max(first_tier, min(preferred, last_tier))
+            else:
+                chunk_size = max(minimum, min(self.chunk_size_mb * MIB, maximum))
+        else:
+            chunk_size = int(storage_size or 0)
+
+        if file_size <= 0 or chunk_size <= 0:
+            raise UploadFailure("EMOS 上传文件或分片大小无效")
+        if chunk_size < required:
+            message = f"当前 EMOS 分片大小会使分片数超过 {MAX_MULTIPART_PARTS} 片"
+            if isinstance(storage_size, dict):
+                message += "，请增大固定分片大小或启用自动分片"
+            raise UploadFailure(message)
+        return chunk_size
 
     def _request_multipart_presigns(self, file_id, num_chunks, max_retries=3):
         """请求 multipart 分片上传的预签名 URL"""
@@ -1241,34 +1209,60 @@ class RobustEmosVideoUploader:
 
         return True  # 即使验证失败，也认为上传可能已完成
 
-    def _step3_multipart(self, file_path, upload_data, file_size, presigns, cache_key=None, resume_from_cache=False):
+    def _step3_multipart(
+        self, file_path, upload_data, file_size, presigns, cache_key=None, *,
+        chunk_size, cache_data=None,
+    ):
         """multipart 预签名分片上传（支持并发多线程）"""
         from concurrent.futures import ThreadPoolExecutor, as_completed
         import threading
 
-        if not presigns:
-            print("⚠ multipart 类型但无 presigns，退化到 onedrive 方式")
-            upload_url = upload_data.get("data", {}).get("upload_url", "")
-            if upload_url:
-                return self._step3_onedrive(file_path, upload_url, file_size, cache_key, resume_from_cache)
+        total_chunks = (file_size + chunk_size - 1) // chunk_size
+        if not isinstance(presigns, list) or len(presigns) != total_chunks:
+            print(f"✗ multipart 凭证数与所需分片数 {total_chunks} 不符")
+            return False
+        if not 0 < total_chunks <= MAX_MULTIPART_PARTS:
+            print(f"✗ multipart 分片数超出范围: {total_chunks}")
             return False
 
-        total_chunks = len(presigns)
-        chunk_size = self.chunk_size_mb * 1024 * 1024
+        chunk_info_list = []
+        seen_numbers = set()
+        for index, presign in enumerate(presigns, start=1):
+            number = presign.get("number", index) if isinstance(presign, dict) else None
+            if (
+                type(number) is not int or number in seen_numbers
+                or not 1 <= number <= total_chunks or not presign.get("upload_url")
+            ):
+                print("✗ multipart 凭证的分片编号或上传地址无效")
+                return False
+            seen_numbers.add(number)
+            start_byte = (number - 1) * chunk_size
+            chunk_info_list.append({
+                "chunk_num": number - 1,
+                "start_byte": start_byte,
+                "part_len": min(chunk_size, file_size - start_byte),
+                "url": presign["upload_url"],
+            })
 
-        # 线程安全
+        if cache_data is None:
+            cache_data = {
+                "cache_key": cache_key,
+                "file_path": str(file_path),
+                "file_size": file_size,
+                "file_mtime_ns": file_path.stat().st_mtime_ns,
+                "step2_result": upload_data,
+                "part_size": chunk_size,
+                "presigns": presigns,
+                "uploaded_chunks": [],
+                "uploaded_etags": [],
+            }
+        uploaded_chunks = cache_data["uploaded_chunks"]
+        uploaded_etags = cache_data["uploaded_etags"]
+        if cache_key:
+            self._save_multipart_cache(cache_key, cache_data)
+
         _lock = threading.Lock()
-        _completed_count = len([])  # 将在下方初始化
         _failed_count = 0
-
-        # 断点续传：从缓存加载已上传分片
-        uploaded_chunks = []
-        uploaded_etags = []
-        if resume_from_cache and cache_key:
-            cache_data = self._load_upload_cache(cache_key, file_path)
-            if cache_data:
-                uploaded_chunks = cache_data.get("uploaded_chunks", [])
-                uploaded_etags = cache_data.get("uploaded_etags", [])
 
         print(f"开始 multipart 分片上传")
         print(f"文件大小: {self._format_size(file_size)}")
@@ -1282,21 +1276,6 @@ class RobustEmosVideoUploader:
             "total_uploaded": 0, "start_time": current_time,
             "last_update_time": current_time, "last_uploaded": 0,
         }
-
-        # 计算每个分片的信息
-        chunk_info_list = []
-        for idx, presign in enumerate(presigns):
-            chunk_num = presign.get("number", idx + 1) - 1
-            start_byte = chunk_num * chunk_size
-            end_byte = min(start_byte + chunk_size, file_size)
-            chunk_info_list.append({
-                "idx": idx,
-                "chunk_num": chunk_num,
-                "start_byte": start_byte,
-                "end_byte": end_byte,
-                "part_len": end_byte - start_byte,
-                "url": presign["upload_url"],
-            })
 
         # 统计已上传的字节数（用于进度条）
         for ci in chunk_info_list:
@@ -1369,10 +1348,7 @@ class RobustEmosVideoUploader:
 
                             # 保存缓存
                             if cache_key:
-                                self._save_multipart_cache(
-                                    cache_key, upload_data,
-                                    uploaded_chunks, uploaded_etags, file_path
-                                )
+                                self._save_multipart_cache(cache_key, cache_data)
 
                         return True
 
@@ -1417,11 +1393,6 @@ class RobustEmosVideoUploader:
 
         if _failed_count > 0:
             print(f"✗ 有 {_failed_count} 个分片上传失败")
-            if cache_key:
-                self._save_multipart_cache(
-                    cache_key, upload_data,
-                    uploaded_chunks, uploaded_etags, file_path
-                )
             return False
 
         if _completed_count < total_chunks:
@@ -1489,7 +1460,9 @@ class RobustEmosVideoUploader:
 
         # 使用获取到的 presigns 进行分片上传
         upload_data["data"] = {"presigns": presigns}
-        return self._step3_multipart(file_path, upload_data, file_size, presigns, cache_key, resume_from_cache)
+        return self._step3_multipart(
+            file_path, upload_data, file_size, presigns, cache_key, chunk_size=chunk_size,
+        )
 
     def step4_confirm_upload(self, file_id, item_type, item_id):
         """只提交一次上传确认。确认异常由调用者查询远端结果。"""

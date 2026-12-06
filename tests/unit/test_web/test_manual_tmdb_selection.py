@@ -2,6 +2,7 @@
 
 import importlib
 import logging
+import os
 import threading
 from queue import Queue
 from unittest.mock import Mock
@@ -41,6 +42,25 @@ def api(monkeypatch):
     app.include_router(manual.router, prefix="/manual")
     with TestClient(app) as client:
         yield client, state, renamer
+
+
+def test_browse_returns_modification_times_for_files_and_directories(api, tmp_path):
+    subfolder = tmp_path / "series"
+    subfolder.mkdir()
+    (subfolder / "episode.mkv").touch()
+    video = tmp_path / "film.mkv"
+    video.write_bytes(b"video")
+    os.utime(subfolder, (1700000000, 1700000000))
+    os.utime(video, (1800000000, 1800000000))
+
+    response = api[0].get("/manual/browse", params={"path": str(tmp_path)})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["directories"] == ["series"]
+    assert data["directory_modified_times"] == {"series": 1700000000}
+    assert data["files"] == [
+        {"name": "film.mkv", "size": 5, "extension": ".mkv", "modified_at": 1800000000}
+    ]
 
 
 @pytest.mark.parametrize("endpoint", ["preview", "validate"])

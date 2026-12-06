@@ -106,7 +106,7 @@ def test_cancelling_during_emos_part_stops_remaining_parts_and_publish(tmp_path)
     uploader.cancel_check = check_cancel
     uploader.step3_chunk_upload = Mock(
         side_effect=lambda path, data, **_: uploader._step3_multipart(
-            path, data, path.stat().st_size, parts
+            path, data, path.stat().st_size, parts, chunk_size=emos.MIB
         )
     )
     with pytest.raises(TaskCancelled):

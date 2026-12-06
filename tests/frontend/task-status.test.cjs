@@ -271,6 +271,56 @@ test('手动规则切换编辑模式后，填法说明仍关联当前字段', ()
     assert.match(text, /popover="auto">每行一条规则/);
 });
 
+test('手动浏览默认混合倒序，切换目录优先、升序和名称排序', () => {
+    const p = page([]);
+    p.run(`
+        const controls = {};
+        for (const key of ['sortBy', 'grouping']) {
+            controls[key] = {
+                dataset: {browseOption: key},
+                addEventListener(_, callback) { this.change = callback; },
+                focus() {},
+            };
+        }
+        const body = {
+            querySelectorAll() { return Object.values(controls); },
+            querySelector(selector) {
+                return Object.values(controls).find(control => selector.includes(control.dataset.browseOption));
+            },
+        };
+        document.getElementById = id => id === 'modalBody' ? body : null;
+        const listing = {
+            path: '/input', parent: '/',
+            directories: ['series-a', 'series-b'],
+            directory_modified_times: {'series-a': 1700000001, 'series-b': 1700000003},
+            files: [
+                {name: 'film-1.mkv', size: 5, extension: '.mkv', modified_at: 1700000004},
+                {name: 'film-2.mkv', size: 5, extension: '.mkv', modified_at: 1700000002},
+            ],
+        };
+        const order = () => [...body.innerHTML.matchAll(/class="file-item" data-path="([^"]+)"/g)]
+            .map(match => match[1].split('/').pop()).join(' ');
+        const change = (key, value) => {
+            controls[key].value = value;
+            controls[key].change();
+        };
+        showBrowseModal(listing);
+    `);
+    assert.equal(p.run('order()'), 'film-1.mkv series-b film-2.mkv series-a');
+    assert.equal(p.run('controls.grouping.value'), 'mixed');
+    assert.equal(p.run('controls.sortBy.value'), 'modified-desc');
+    assert.equal(p.run('body.innerHTML.match(/<time datetime=/g).length'), 4);
+    p.run("change('grouping', 'directories-first')");
+    assert.equal(p.run('order()'), 'series-b series-a film-1.mkv film-2.mkv');
+    p.run("change('sortBy', 'modified-asc')");
+    assert.equal(p.run('order()'), 'series-a series-b film-2.mkv film-1.mkv');
+    p.run("showBrowseModal({...listing, path: '/input/subfolder'})");
+    assert.equal(p.run('controls.sortBy.value'), 'modified-asc');
+    assert.equal(p.run('controls.grouping.value'), 'directories-first');
+    p.run("change('sortBy', 'name')");
+    assert.equal(p.run('order()'), 'series-a series-b film-1.mkv film-2.mkv');
+});
+
 test('手动处理按配置列出目录，以当前目录浏览和扫描并保留已选文件', async () => {
     const p = page([]);
     const result = await p.run(`

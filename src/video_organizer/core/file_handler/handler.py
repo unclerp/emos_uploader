@@ -192,7 +192,8 @@ class VideoFileHandler:
         )  # default / internal / global
         self.emos_chunk_size_mb = self.emos_config.get(
             "chunk_size_mb", 50
-        )  # 分片大小(MB)，默认50
+        )  # 固定分片大小（MiB）
+        self.emos_auto_chunk_size = self.emos_config.get("auto_chunk_size", False)
         self.emos_max_workers = int(
             self.emos_config.get("max_workers", 3)
         )  # 并发上传线程数，默认3
@@ -825,6 +826,7 @@ class VideoFileHandler:
                 self.emos_auth_token,
                 base_url=self.emos_base_url,
                 chunk_size_mb=int(self.emos_chunk_size_mb),
+                auto_chunk_size=getattr(self, "emos_auto_chunk_size", False),
                 max_workers=int(self.emos_max_workers),
             )
             upload_result = uploader.upload_video(
@@ -1584,6 +1586,7 @@ class VideoFileHandler:
                             self.emos_auth_token,
                             base_url=self.emos_base_url,
                             chunk_size_mb=int(self.emos_chunk_size_mb),
+                            auto_chunk_size=getattr(self, "emos_auto_chunk_size", False),
                             telegram_config=self.telegram_config,
                             max_workers=int(self.emos_max_workers),
                         )

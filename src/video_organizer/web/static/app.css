@@ -492,10 +492,12 @@ table .col-actions { min-width: 110px; }
 .file-browser { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; }
 .file-browser-header {
     background: var(--bg-secondary); padding: 10px 14px;
-    display: flex; align-items: center; gap: 10px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
     border-bottom: 1px solid var(--border);
 }
-.file-browser-path { flex: 1; font-family: var(--font-mono); font-size: 0.8125rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-browser-path { flex: 1 1 9rem; min-width: 0; font-family: var(--font-mono); font-size: 0.8125rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-browser-sort-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.file-browser-sort-controls .form-select { width: auto; padding-top: 4px; padding-bottom: 4px; font-size: 0.8125rem; }
 .file-list { max-height: 360px; overflow-y: auto; }
 .file-item {
     display: flex; align-items: center; gap: 10px;
@@ -504,6 +506,11 @@ table .col-actions { min-width: 110px; }
 }
 .file-item:last-child { border-bottom: none; }
 .file-item:hover { background: var(--bg-tertiary); }
+.file-browser-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.file-browser-meta { display: flex; flex-shrink: 0; gap: 8px; color: var(--text-muted); white-space: nowrap; }
+@media (max-width: 520px) {
+    .file-browser-meta { flex-direction: column; align-items: flex-end; gap: 2px; }
+}
 .file-icon { width: 18px; height: 18px; flex-shrink: 0; color: var(--text-muted); }
 .file-icon.folder { color: var(--yellow); }
 .file-icon.video { color: var(--accent); }
