@@ -130,6 +130,9 @@ docker rm video-organizer
 使用项目自带的 Dockerfile 和 Compose，保留 `NET_ADMIN` 与
 `restart: unless-stopped`，以及容器独立的单网卡 bridge 网络。
 自定义镜像或旧版部署首次加装时需要重建镜像和容器。
+如果原先用 Compose 的 `user:` 指定运行用户，改用环境变量
+`VIDEO_ORGANIZER_RUN_UID` 和 `VIDEO_ORGANIZER_RUN_GID` 保留原 UID/GID。
+入口脚本会以 root 配置网卡，再切换到指定的普通用户。
 
 ## 首次配置
 
