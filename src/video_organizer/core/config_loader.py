@@ -30,6 +30,7 @@ DEFAULT_CONFIG = {
         "directory_metadata_format": "nfo",
         "directory_polling_interval": 5,
     },
+    "network_limit": {"egress_mbit": 0},
     "manual_processing": {
         "roots": [],
     },

@@ -121,6 +121,16 @@ docker rm video-organizer
 
 - `8080` - Web 管理界面
 
+### 容器出口限速
+
+在「配置管理 → 系统配置 → 网络限速」填写容器的出站上限（Mbit/s），
+`0` 表示不限速。保存后点页面顶部的「重启服务」，当前上传结束后会由 Docker
+重新启动应用，并在上传开始前配置 Linux TBF。
+
+使用项目自带的 Dockerfile 和 Compose，保留 `NET_ADMIN` 与
+`restart: unless-stopped`，以及容器独立的单网卡 bridge 网络。
+自定义镜像或旧版部署首次加装时需要重建镜像和容器。
+
 ## 首次配置
 
 ### 1. 获取管理员密码

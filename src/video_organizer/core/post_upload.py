@@ -12,6 +12,7 @@ from sqlalchemy.orm import object_session
 from ..database.models import DownloadFileBinding, PostUploadAction, UploadTask
 from ..database.session import get_session_local
 from .retry_policy import EMOS_RECENT_UPLOAD
+from .service_restart import service_restart
 
 logger = logging.getLogger(__name__)
 # 热更新的新旧监控器不能对同一种子同时发起操作。
@@ -344,7 +345,12 @@ class QBPostUpload:
                     if manager.current is not self.generation:
                         return
                     leases.enter_context(manager.lease(self.generation))
-            self._reconcile_snapshot(by_hash)
+            if not service_restart.begin_job():
+                return
+            try:
+                self._reconcile_snapshot(by_hash)
+            finally:
+                service_restart.finish_job()
 
     def _reconcile_snapshot(self, by_hash):
         with _action_lock, get_session_local()() as db:

@@ -32,6 +32,8 @@ FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
     ca-certificates \
+    iproute2 \
+    util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -55,9 +57,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 EXPOSE 8080
 
-# 使用非 root 用户运行
+# 入口程序放在只读的镜像路径，由它配置网卡后切换到普通用户。
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
-USER appuser
+COPY --chmod=0755 docker/docker-entrypoint.sh /usr/local/bin/video-organizer-entrypoint
+COPY docker/configure-tbf.py /usr/local/libexec/video-organizer-tbf.py
+ENTRYPOINT ["/usr/local/bin/video-organizer-entrypoint"]
 
 # 默认启动 Web 管理界面（带文件监控）
 CMD ["python", "run_organizer.py", "--web", "--web-host", "0.0.0.0", "--web-port", "8080"]

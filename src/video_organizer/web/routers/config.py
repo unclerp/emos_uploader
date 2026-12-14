@@ -13,10 +13,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..services.state import get_state_manager
+from ...core.service_restart import service_restart
 from ...core.telegram_config import cloud_config
 from ...database.session import get_session_local
 from ...database.models import ManualRule, ReleaseGroupMapping, LlmProvider, RuntimeConfig
@@ -86,6 +87,11 @@ def _persist_apply(state, config):
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     saved = state.get_saved_config()
+    network = service_restart.status(config)
+    if network["saved_mbit"] and not network["available"] and (
+        config.get("network_limit") != saved.get("network_limit")
+    ):
+        raise HTTPException(status_code=409, detail="当前容器未启用出口限速能力")
     for section, values in config.items():
         if not isinstance(values, dict) or section.split(".")[:2] != [
             "downloader",
@@ -104,6 +110,8 @@ def _persist_apply(state, config):
         update_config(config, path)
         config = load_config(path)
     result = state.apply_config(config, path)
+    if result["applied"] and service_restart.status(config)["pending"]:
+        result["message"] = "配置已保存，容器出口限速在重启服务后生效"
     return ConfigResponse(success=True, config=state.get_saved_config(), **result)
 
 
@@ -416,10 +424,23 @@ router.include_router(db_router)
 
 @router.get("/application-status")
 def config_application_status():
+    state = get_state_manager()
     return {
         "success": True,
-        "application": get_state_manager().get_config_application_status(),
+        "application": state.get_config_application_status(),
+        "restart": service_restart.status(state.get_saved_config()),
     }
+
+
+@router.post("/restart", status_code=202)
+@serialize_write
+def request_service_restart(background: BackgroundTasks):
+    status = service_restart.status(get_state_manager().get_saved_config())
+    if not status["available"] or not status["pending"]:
+        raise HTTPException(status_code=409, detail="没有可通过重启应用的容器限速更改")
+    if service_restart.schedule():
+        background.add_task(service_restart.wait_and_stop)
+    return {"success": True, "message": "已安排重启，正在等待当前任务结束"}
 
 
 @router.get("/telegram-seek/status")

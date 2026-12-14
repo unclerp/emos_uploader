@@ -187,6 +187,7 @@ function bindEvents() {
         showConfirm('重试全部', '确定要重试所有可重试的任务吗？', retryAllFailedTasks);
     });
     el.reloadConfigBtn.addEventListener('click', reloadConfig);
+    document.getElementById('restartServiceBtn')?.addEventListener('click', requestServiceRestart);
     setInterval(refreshConfigApplicationStatus, 5000);
     setInterval(refreshSeekStatus, 5000);
     el.saveConfigBtn.addEventListener('click', saveConfig);
@@ -1037,6 +1038,13 @@ function renderConfigField(section, key, value) {
             help = '默认 120 秒，从上一次查询结束后开始计时。';
         }
     }
+    if (section === 'network_limit' && key === 'egress_mbit') {
+        label = '容器出口限速（Mbit/s）';
+        help = '整个 Video Organizer 容器共用的出站上限。0 表示不限速，保存后重启服务生效。';
+        inputHtml = `<input type="number" min="0" step="1" id="${inputId}" name="${inputName}"
+            value="${escapeHtml(String(value))}">
+            <small id="networkLimitStatus">${escapeHtml(networkLimitStatusText(_configRestartStatus))}</small>`;
+    }
     if (section === 'emos' && key === 'auto_chunk_size') {
         label = '自动分片';
         help = '适用于 EMOS multipart 上传。按 50 MiB 一档选择大小，单文件最多 800 片。关闭时使用固定分片大小。';
@@ -1153,6 +1161,49 @@ function showConfigApplication(result) {
 }
 
 let _configApplicationStatusLoading = false;
+let _configRestartStatus;
+let _restartRequestPending = false;
+
+function networkLimitStatusText(status) {
+    if (!status) return '';
+    if (!status.available) return '当前容器未启用出口限速能力。';
+    return status.applied_mbit ? `当前生效：${status.applied_mbit} Mbit/s` : '当前不限速';
+}
+
+function renderConfigRestartStatus(status) {
+    const panel = document.getElementById('configRestartNotice');
+    if (!panel || !status) return;
+    _configRestartStatus = status;
+    const network = document.getElementById('networkLimitStatus');
+    if (network) network.textContent = networkLimitStatusText(status);
+    if (status.scheduled) _restartRequestPending = false;
+    panel.hidden = !status.pending && !status.scheduled;
+    const text = document.getElementById('configRestartText');
+    const button = document.getElementById('restartServiceBtn');
+    text.textContent = status.scheduled || _restartRequestPending
+        ? '已安排重启，当前任务结束后重启服务。'
+        : '容器出口限速已保存，重启后生效。';
+    button.disabled = status.scheduled || _restartRequestPending || !status.available;
+}
+
+async function requestServiceRestart() {
+    if (!_configRestartStatus?.available || _configRestartStatus.scheduled || _restartRequestPending) return;
+    const timing = _configRestartStatus.active_jobs
+        ? '服务会停止领取新任务，等当前任务结束后重启。'
+        : '当前空闲，服务将立即重启。';
+    if (!window.confirm(`将重启 Video Organizer 容器。${timing}`)) return;
+    _restartRequestPending = true;
+    renderConfigRestartStatus(_configRestartStatus);
+    try {
+        await apiRequest('/config/restart', { method: 'POST' });
+        // 应用可能在下一次状态轮询之前已经退出。
+        renderConfigRestartStatus({ ..._configRestartStatus, scheduled: true });
+    } catch (error) {
+        _restartRequestPending = false;
+        renderConfigRestartStatus(_configRestartStatus);
+        showToast(`重启服务请求失败：${error.message}`, 'error');
+    }
+}
 
 async function refreshConfigApplicationStatus() {
     const panel = document.getElementById('configApplicationStatus');
@@ -1162,6 +1213,7 @@ async function refreshConfigApplicationStatus() {
     const timeout = setTimeout(() => controller.abort(), 8000);
     try {
         const result = await apiRequest('/config/application-status', { signal: controller.signal });
+        renderConfigRestartStatus(result.restart);
         const status = result.application;
         let text = status.status === 'failed' ? '应用失败，旧配置继续运行。' :
             status.status === 'preparing' ? '正在初始化新组件，旧配置继续运行。' : `运行配置版本：${status.version}`;

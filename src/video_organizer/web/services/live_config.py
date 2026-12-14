@@ -419,7 +419,10 @@ class LiveConfig:
             candidate = None
             try:
                 config = with_llm_snapshot(normalize_config(config))
-                if self.current and config == self.current.config:
+                hot_config = {k: v for k, v in config.items() if k != "network_limit"}
+                if self.current and hot_config == {
+                    k: v for k, v in self.current.config.items() if k != "network_limit"
+                }:
                     from ...notifications.telegram import get_dispatcher
 
                     get_dispatcher().configure_application(config)

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Video Organizer 管理后台</title>
-    <link rel="stylesheet" href="/static/app.css?v=df1578037f4f">
+    <link rel="stylesheet" href="/static/app.css?v=9af61d86e0d5">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%2300d4ff'%3E%3Cpath d='M4 4h16a2 2 0 012 2v12a2 2 0 01-2 2H4a2 2 0 01-2-2V6a2 2 0 012-2zm0 2v12h16V6H4zm2 2h4v4H6V8zm6 0h6v2h-6V8zm0 4h6v2h-6v-2zm-6 2h12v2H6v-2z'/%3E%3C/svg%3E">
 </head>
 <body>
@@ -287,6 +287,10 @@
                         </button>
                     </div>
                 </div>
+                <div id="configRestartNotice" class="config-restart-notice" role="status" hidden>
+                    <span id="configRestartText"></span>
+                    <button type="button" class="btn btn-console" id="restartServiceBtn">重启服务</button>
+                </div>
                 <div class="config-layout">
                     <nav class="config-nav" id="configNav">
                         <div class="cnav-header">
@@ -323,6 +327,11 @@
                                 <span class="cnav-led"></span>
                                 <span class="cnav-label">处理配置</span>
                                 <span class="cnav-badge">3</span>
+                            </a>
+                            <a class="cnav-item" data-section="network_limit">
+                                <span class="cnav-led"></span>
+                                <span class="cnav-label">网络限速</span>
+                                <span class="cnav-badge">1</span>
                             </a>
                             <a class="cnav-item" data-section="hash_wash">
                                 <span class="cnav-led"></span>
@@ -726,6 +735,6 @@
     <script src="/static/api.js?v=ef3533d31970"></script>
     <script src="/static/ui.js?v=c30b1b20de40"></script>
     <script src="/static/rules.js?v=d1c9529d32bf"></script>
-    <script src="/static/app.js?v=30b6b9479c14"></script>
+    <script src="/static/app.js?v=9a779a10f2f0"></script>
 </body>
 </html>

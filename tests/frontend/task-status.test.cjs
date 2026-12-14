@@ -437,3 +437,28 @@ test('监控路径映射说明区分路径替换、Docker 挂载与 qB 自有映
     assert.match(field, /Docker 中挂载/);
     assert.match(field, /qB 填了自己的路径映射时优先用自己的/);
 });
+
+test('网络限速保存后显示页顶重启入口，重启已安排时禁止重复提交', async () => {
+    const p = page([]);
+    p.run(`
+        const restartNodes = {
+            configRestartNotice: {hidden: true},
+            configRestartText: {},
+            restartServiceBtn: {},
+            networkLimitStatus: {},
+        };
+        document.getElementById = id => restartNodes[id] || null;
+        window.confirm = () => true;
+        renderConfigRestartStatus({pending: true, scheduled: false, available: true, applied_mbit: 850, active_jobs: 1});
+    `);
+    assert.equal(p.run('restartNodes.configRestartNotice.hidden'), false);
+    assert.match(p.run('restartNodes.configRestartText.textContent'), /重启后生效/);
+    assert.match(p.run('restartNodes.networkLimitStatus.textContent'), /850 Mbit\/s/);
+    await p.run('requestServiceRestart()');
+    assert.deepEqual(p.requests, ['/api/config/restart']);
+    assert.deepEqual(p.methods, ['POST']);
+    assert.equal(p.run('restartNodes.restartServiceBtn.disabled'), true);
+    p.run('renderConfigRestartStatus({pending: false, scheduled: false, available: true, applied_mbit: 750})');
+    assert.equal(p.run('restartNodes.configRestartNotice.hidden'), true);
+    assert.match(p.run('restartNodes.networkLimitStatus.textContent'), /750 Mbit\/s/);
+});

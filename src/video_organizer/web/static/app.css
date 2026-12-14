@@ -1095,3 +1095,12 @@ th, td, .config-field-label, .stat-label, .nav-item, .cnav-item,
     .login-card { padding: 24px 16px; }
     .login-title { font-size: 1.1rem; }
 }
+
+.config-restart-notice:not([hidden]) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+}

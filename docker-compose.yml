@@ -13,6 +13,8 @@ services:
     image: video-organizer:latest
     container_name: video-organizer
     restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
     ports:
       - "8080:8080"
     volumes:
@@ -48,6 +50,8 @@ services:
     image: video-organizer:latest
     container_name: video-organizer-web
     restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
     ports:
       - "8080:8080"
     volumes:
@@ -72,6 +76,8 @@ services:
     image: video-organizer:latest
     container_name: video-organizer-dev
     restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
     ports:
       - "8080:8080"
     volumes:

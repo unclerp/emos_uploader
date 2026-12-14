@@ -36,6 +36,8 @@ def normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
                     if isinstance(value, bool) or str(value).strip() != str(int(value)):
                         raise ValueError("必须为整数")
                     values[key] = int(value)
+                    if section == "network_limit" and key == "egress_mbit" and values[key] < 0:
+                        raise ValueError("容器出口限速不能为负数")
                     if (
                         key
                         in (

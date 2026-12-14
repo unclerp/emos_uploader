@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
 
 # 导入项目内部的上传工具
+from ..service_restart import service_restart
 from ...upload.emos_uploader import RobustEmosVideoUploader, emos_lookup_headers
 
 from ..renamer import VideoRenamer
@@ -690,7 +691,7 @@ class VideoFileHandler:
                     lambda: not self._queue_running
                     or worker_id <= self.max_upload_workers
                 )
-            if not self._queue_running:
+            if not self._queue_running or service_restart.requested:
                 break
             try:
                 # print(f"DEBUG: 工作线程 #{worker_id} 等待任务...")
@@ -720,27 +721,32 @@ class VideoFileHandler:
 
                 # 出队即开始处理；排队集合只保留尚未被工作线程接收的文件。
                 with self._queue_lock:
+                    if not service_restart.begin_job():
+                        self._upload_queue.put(queued_item)
+                        self._upload_queue.task_done()
+                        return
                     self._queued_files.discard(file_path)
                     cancelled_id = self._cancelled_queue_files.pop(file_path, None)
                     if cancelled_id is not None and cancelled_id == task_id:
                         self._processing_files.discard(file_path)
                         self._upload_queue.task_done()
+                        service_restart.finish_job()
                         continue
 
-                # 为当前文件的处理设置日志标识，之后产生的日志都会带上 [编号 文件名]
-                set_file_id(file_path)
-
-                print(f"DEBUG: 工作线程 #{worker_id} 获取到任务: {file_path}")
-
-                # 显示队列状态
-                queue_size = self._upload_queue.qsize()
-                console_log(f"\n{'='*80}")
-                console_log(f"📋 工作线程 #{worker_id} 开始处理任务")
-                console_log(f"当前任务: {os.path.basename(file_path)}")
-                console_log(f"剩余任务: {queue_size}")
-                console_log(f"{'='*80}")
-
                 try:
+                    # 为当前文件的处理设置日志标识，之后产生的日志都会带上 [编号 文件名]
+                    set_file_id(file_path)
+
+                    print(f"DEBUG: 工作线程 #{worker_id} 获取到任务: {file_path}")
+
+                    # 显示队列状态
+                    queue_size = self._upload_queue.qsize()
+                    console_log(f"\n{'='*80}")
+                    console_log(f"📋 工作线程 #{worker_id} 开始处理任务")
+                    console_log(f"当前任务: {os.path.basename(file_path)}")
+                    console_log(f"剩余任务: {queue_size}")
+                    console_log(f"{'='*80}")
+
                     self._process_file_internal(
                         file_path,
                         worker_id,
@@ -776,6 +782,7 @@ class VideoFileHandler:
                         self._processing_files.discard(file_path)
 
                     self._upload_queue.task_done()
+                    service_restart.finish_job()
                     # 显式垃圾回收
                     import gc
 
@@ -1090,6 +1097,10 @@ class VideoFileHandler:
             with self._queue_lock:
                 self._queued_files.discard(file_path)
                 getattr(self, "_cancelled_queue_files", {}).pop(file_path, None)
+            if not service_restart.begin_job():
+                with self._queue_lock:
+                    self._processing_files.discard(file_path)
+                return True
             try:
                 return self._process_file_internal(
                     file_path, tracking_task_id=tracking_task_id
@@ -1097,6 +1108,7 @@ class VideoFileHandler:
             finally:
                 with self._queue_lock:
                     self._processing_files.discard(file_path)
+                service_restart.finish_job()
 
     def _process_file_internal(
         self, file_path, worker_id=0, tmdb_override=None, tracking_task_id=None
@@ -2297,6 +2309,10 @@ class VideoFileHandler:
             with self._queue_lock:
                 self._queued_files.discard(file_path)
                 getattr(self, "_cancelled_queue_files", {}).pop(file_path, None)
+            if not service_restart.begin_job():
+                with self._queue_lock:
+                    self._processing_files.discard(file_path)
+                return True
             try:
                 return self._process_file_internal(
                     file_path,
@@ -2306,6 +2322,7 @@ class VideoFileHandler:
             finally:
                 with self._queue_lock:
                     self._processing_files.discard(file_path)
+                service_restart.finish_job()
 
     def stop_upload_queue(self):
         """停止上传队列处理线程"""
