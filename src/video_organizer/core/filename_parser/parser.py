@@ -161,17 +161,21 @@ class FilenameParser:
 
         含 SxxExx 视为剧集，否则视为电影。
         """
-        m = re.match(r"^\[([\u4e00-\u9fff]+)\]\.(.+?)\.(\d{4})\.", stem)
+        m = re.match(
+            r"^\[([\u4e00-\u9fff]+(?:第\d+季[\u4e00-\u9fff]*)*)\]\.(.+?)\.(\d{4})\.",
+            stem,
+        )
         if not m:
             return {}
         cn_title, en_title, year = m.group(1), m.group(2), m.group(3)
         # SxxExx 从完整主干搜索（en_title 非贪婪截断在年份前，
         # "[中文].English.2025.S01E22.2160p..." 的 S01E22 在年份之后）
-        se = re.search(r"(?i)\bS(\d{1,2})E(\d{1,4})\b", stem)
+        se = re.search(r"(?i)\bS(\d{1,2})EP?(\d{1,4})\b", stem)
         if se:
             logger.info(f"L4 PT 命名法命中(剧集): '{stem}' -> {cn_title}")
             return {
                 "show_name": cn_title,
+                "_pt_tv_titles": (cn_title, en_title),
                 "season": int(se.group(1)),
                 "episode": int(se.group(2)),
                 "year": int(year),

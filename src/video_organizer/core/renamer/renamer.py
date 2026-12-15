@@ -1137,6 +1137,8 @@ class VideoRenamer:
                 )
                 if native:
                     for k, v in native.items():
+                        if k == "_pt_tv_titles" and "show_name" in locked_fields:
+                            continue
                         if v is not None and k not in locked_fields:
                             metadata[k] = v
                     logger.info(f"原生确定性解析命中: {native}")
@@ -3847,6 +3849,8 @@ class VideoRenamer:
         media_type_hint: str,
         year: Optional[str],
         language: Optional[str],
+        *,
+        prepare_term: bool = True,
     ) -> List[Dict]:
         """
         基于语言的搜索辅助方法（支持分页，带 single-flight 合并与结果缓存）
@@ -3865,6 +3869,8 @@ class VideoRenamer:
         空结果也短时缓存（TTL），避免“识别失败”的搜索词被反复重试打爆 TMDB 限速。
         """
         cache_key = (search_term, media_type_hint, year, language)
+        if not prepare_term:
+            cache_key += (False,)
 
         # 空结果短时缓存过期清理（防止 429/网络抖动后搜索词被永久标记失败）
         expiry = self._search_empty_ttl.get(cache_key)
@@ -3884,9 +3890,9 @@ class VideoRenamer:
                 # 直接使用搜索词，不翻译；但先经 _prepare_search_term 清洗
                 # （中文双标题剥离/去季集标记），否则脏 show_name 搜索必然 miss
                 # （如 "小精灵2 Gremlins 2 - The New Batch remux ()" → "小精灵2"）
-                final_search_term = (
-                    self._prepare_search_term(search_term) or search_term
-                )
+                final_search_term = search_term
+                if prepare_term:
+                    final_search_term = self._prepare_search_term(search_term) or search_term
                 tmdb = self.tmdb_client
 
                 # 安全地处理年份参数，避免无效年份导致搜索失败
@@ -5779,8 +5785,10 @@ class VideoRenamer:
                         pass
                 return text
 
+            # 双标题按原始中文名开始搜索，不能使用清理词的跨语言缓存跳过顺序。
+            pt_titles = metadata.pop("_pt_tv_titles", None) if media_type_hint == "tv" else None
             # 检查缓存（get 原子读取，避免 contains+getitem 间被 LRU 淘汰）
-            results = self._search_cache.get(cache_key)
+            results = None if pt_titles else self._search_cache.get(cache_key)
             if results is not None:
                 logger.info(f"使用缓存的搜索结果: {cache_key}")
             else:
@@ -5896,14 +5904,49 @@ class VideoRenamer:
                 f"搜索词='{prepared_search_term}', 语言={primary_language}"
             )
 
-            # 调用置信度驱动的搜索方法
-            primary_results = self._search_tmdb_by_type(
-                prepared_search_term,
-                media_type_hint,
-                confidence,
-                search_year,
-                primary_language,
-            )
+            if pt_titles:
+                chinese_title, english_title = pt_titles
+                clean_title = re.sub(
+                    r"第(?:\d+|[零〇一二两兩三四五六七八九十百千]+)季(?:第\d+集)?",
+                    "",
+                    chinese_title,
+                ).strip()
+                english_title = self._prepare_search_term(english_title.replace(".", " "))
+                season_value = str(metadata.get("season"))
+                season = int(season_value) if season_value.isdigit() else None
+                for term in dict.fromkeys((chinese_title, clean_title, english_title)):
+                    if not term:
+                        continue
+                    language = "zh-CN" if is_chinese(term) else "en-US"
+                    candidates = self._search_with_language(
+                        term, "tv", None, language, prepare_term=False
+                    )
+                    _, exact_matches = has_exact_match(candidates, term, return_all=True)
+                    # 已知缺少目标季的同名条目不能挡住下一轮搜索。
+                    for match in exact_matches:
+                        capacity = self._get_tv_episode_capacity(match["id"])
+                        season_counts = capacity[1] if capacity else {}
+                        if season is None or not season_counts or season in season_counts:
+                            primary_results.append(match)
+                    if primary_results:
+                        search_term = prepared_search_term = term
+                        search_term_is_chinese = is_chinese(term)
+                        primary_language = language
+                        secondary_language = "en-US" if search_term_is_chinese else "zh-CN"
+                        break
+                if not primary_results:
+                    logger.warning(f"中英双标题没有找到匹配 '{chinese_title}' 的剧集")
+                    metadata.setdefault("tmdb_id", "")
+                    metadata.pop("parent_show_name", None)
+                    return metadata
+            else:
+                primary_results = self._search_tmdb_by_type(
+                    prepared_search_term,
+                    media_type_hint,
+                    confidence,
+                    search_year,
+                    primary_language,
+                )
 
             # 打印搜索结果摘要
             if primary_results:

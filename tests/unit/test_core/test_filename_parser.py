@@ -1,5 +1,7 @@
 """确定性文件名解析器（路径上下文层）测试。"""
 
+import pytest
+
 from video_organizer.core.filename_parser import FilenameParser
 
 
@@ -363,3 +365,55 @@ class TestNativeLayersEndToEnd:
         md = self._make(entry).extract_metadata(str(f))
         assert md["media_type"] == "movie"
         assert md["show_name"] == "1917"
+
+
+@pytest.mark.parametrize(
+    ("title", "result_term", "expected_terms"),
+    [
+        ("镇魂街第5季", "镇魂街第5季", ["镇魂街第5季"]),
+        ("镇魂街第五季", "镇魂街", ["镇魂街第五季", "镇魂街"]),
+        ("镇魂街第5季特别篇", "镇魂街特别篇", ["镇魂街第5季特别篇", "镇魂街特别篇"]),
+        ("镇魂街第五季", "Rakshasa Street", ["镇魂街第五季", "镇魂街", "Rakshasa Street"]),
+        ("镇魂街", "Rakshasa Street", ["镇魂街", "Rakshasa Street"]),
+        ("镇魂街第五季", None, ["镇魂街第五季", "镇魂街", "Rakshasa Street"]),
+    ],
+)
+def test_pt_series_tries_original_cleaned_then_english(title, result_term, expected_terms):
+    from unittest.mock import Mock
+
+    from video_organizer.core.renamer import VideoRenamer
+
+    entry = {
+        "name": result_term or "镇魂街",
+        "id": 70923,
+        "media_type": "tv",
+        "first_air_date": "2016-04-28",
+        "seasons": [{"season_number": 5, "episode_count": 30, "air_date": "2026-12-11"}],
+    }
+    wrong_season = {**entry, "name": title, "id": 74237, "popularity": 9999}
+    tmdb = Mock()
+    tmdb.search_all_pages.side_effect = (
+        lambda method, term, **_: [entry]
+        if term == result_term
+        else [wrong_season] if term == title else []
+    )
+    tmdb.search_web_fallback.return_value = []
+    tmdb.get_tv_details.side_effect = lambda item, **_: (
+        entry if item == 70923
+        else {**wrong_season, "seasons": [{"season_number": 1, "episode_count": 24}]}
+    )
+    tmdb.get_external_ids.return_value = {}
+    tmdb.get_tv_credits.return_value = {}
+    tmdb.get_season_details.return_value = {}
+    tmdb.get_tv_episode_details.return_value = {}
+    renamer = VideoRenamer("")
+    renamer.tmdb_client = tmdb
+    filename = f"[{title}].Rakshasa.Street.S05E01.2026.2160p.WEB-DL.H265-OurTV.mp4"
+
+    result = renamer.extract_metadata(filename)
+
+    assert [call.args[1] for call in tmdb.search_all_pages.call_args_list] == expected_terms
+    assert all(call.args[0] == "search_tv" for call in tmdb.search_all_pages.call_args_list)
+    assert all(call.kwargs["year"] is None for call in tmdb.search_all_pages.call_args_list)
+    assert result["tmdb_id"] == (70923 if result_term else "")
+    assert (int(result["season"]), int(result["episode"])) == (5, 1)
